@@ -25,6 +25,7 @@ from api.support import (
 )
 from services.account_service import account_service
 from services.config import config
+from services import register_service
 from services.cpa_service import cpa_config, cpa_import_service, list_remote_files
 from services.oauth_login_service import OAuthLoginError, oauth_login_service
 from services.sub2api_service import (
@@ -70,6 +71,13 @@ class AccountUpdateRequest(BaseModel):
     status: str | None = None
     quota: int | None = None
     proxy: str | None = None
+
+
+class ProxyRebindRequest(BaseModel):
+    """批量改绑代理：按「原代理片段」匹配账号，统一改成「新代理」。"""
+
+    old_proxy: str = ""
+    new_proxy: str = ""
 
 
 class CPAPoolCreateRequest(BaseModel):
@@ -388,6 +396,36 @@ def create_router() -> APIRouter:
                 )
             raise HTTPException(status_code=404, detail={"error": "account not found"})
         return {"item": account, "items": account_service.list_accounts()}
+
+    @router.get("/api/accounts/proxy-bind/count")
+    async def count_proxy_bind(
+            proxy: str = "",
+            authorization: str | None = Header(default=None),
+    ):
+        """按「原代理片段」查号池里有多少账号、涉及哪些代理地址。"""
+        require_admin(authorization)
+        try:
+            return await run_in_threadpool(
+                register_service.count_accounts_by_proxy_hint, proxy
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+    @router.post("/api/accounts/proxy-bind")
+    async def rebind_proxy_by_hint(
+            body: ProxyRebindRequest,
+            authorization: str | None = Header(default=None),
+    ):
+        """批量把「proxy 含 old_proxy 片段」的账号改成 new_proxy 对应的代理。"""
+        require_admin(authorization)
+        try:
+            return await run_in_threadpool(
+                register_service.rebind_accounts_by_proxy,
+                body.old_proxy,
+                body.new_proxy,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
 
     @router.post("/api/accounts/oauth/start")
     async def start_oauth_login(

@@ -1420,6 +1420,68 @@ def release_bind_proxy(proxy: str) -> bool:
         return bool(result.rowcount)
 
 
+def reserve_bind_slots(proxy: str, count: int) -> bool:
+    """一次性占 N 个号池绑定名额（批量改绑专用）。
+
+    为什么不用「循环调 bind_proxy」：那样是 N 次独立占用，
+    名额只够一半时会占上几个然后中途失败 —— 账号改了一半、名额全乱。
+    这里是一条**条件 UPDATE**：要么整批占上，要么一个都不占。
+
+    条件 `bind_max_uses = 0 OR bind_used_count + N <= bind_max_uses`
+    同时保证了并发安全：两个批量操作同时抢同一个代理，只有一个能成功。
+    """
+    proxy = str(proxy or "").strip()
+    try:
+        n = int(count or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if not proxy or n <= 0:
+        return False
+    with register_session_scope() as session:
+        result = session.execute(
+            sa_update(ProxyPoolModel)
+            .where(
+                ProxyPoolModel.proxy == proxy,
+                ProxyPoolModel.enabled.is_(True),
+                ProxyPoolModel.proxy_type == "static",
+                (ProxyPoolModel.bind_max_uses == 0)
+                | (ProxyPoolModel.bind_used_count + n <= ProxyPoolModel.bind_max_uses),
+            )
+            .values(
+                bind_used_count=ProxyPoolModel.bind_used_count + n,
+                last_used_at=time.time(),
+            )
+        )
+        return bool(result.rowcount)
+
+
+def release_bind_slots(proxy: str, count: int) -> bool:
+    """一次性归还 N 个绑定名额（减到负数就归零）。"""
+    proxy = str(proxy or "").strip()
+    try:
+        n = int(count or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if not proxy or n <= 0:
+        return False
+    with register_session_scope() as session:
+        result = session.execute(
+            sa_update(ProxyPoolModel)
+            .where(ProxyPoolModel.proxy == proxy)
+            .values(
+                bind_used_count=sa_case(
+                    (
+                        ProxyPoolModel.bind_used_count >= n,
+                        ProxyPoolModel.bind_used_count - n,
+                    ),
+                    else_=0,
+                ),
+                last_used_at=time.time(),
+            )
+        )
+        return bool(result.rowcount)
+
+
 def list_bind_proxies() -> list[dict[str, Any]]:
     """可绑账号的静态代理列表（含剩余名额），供前端选择。"""
     return [

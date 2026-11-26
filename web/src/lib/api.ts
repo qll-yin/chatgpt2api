@@ -416,6 +416,27 @@ export async function refreshAccounts(accessTokens: string[]) {
   });
 }
 
+/** 按「原代理片段」查号池里有多少账号、涉及哪些代理地址。 */
+export async function countAccountsByProxy(proxy: string) {
+  return httpRequest<{
+    count: number;
+    proxies: Array<{ proxy: string; count: number }>;
+  }>(`/api/accounts/proxy-bind/count?proxy=${encodeURIComponent(proxy)}`);
+}
+
+/** 批量把包含「原代理片段」的账号改绑到「新代理」。 */
+export async function rebindAccountsProxy(oldProxy: string, newProxy: string) {
+  return httpRequest<{
+    updated: number;
+    target: string;
+    released: Record<string, number>;
+    message?: string;
+  }>("/api/accounts/proxy-bind", {
+    method: "POST",
+    body: { old_proxy: oldProxy, new_proxy: newProxy },
+  });
+}
+
 export async function fetchRefreshProgress(progressId: string) {
   return httpRequest<RefreshProgressResponse>(`/api/accounts/refresh/progress/${progressId}`);
 }

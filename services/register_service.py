@@ -250,6 +250,139 @@ def rebind_account_proxy(old_proxy: str, new_proxy: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _proxy_hint(text: str, label: str) -> str:
+    """校验 / 规范化用户输入的代理片段（IP、host:port、或完整 URL 都行）。"""
+    value = str(text or "").strip()
+    if len(value) < 3:
+        raise ValueError(f"「{label}」至少输入 3 个字符（比如 IP 片段或 host:port）")
+    return value
+
+
+def count_accounts_by_proxy_hint(hint: str) -> dict[str, Any]:
+    """查询号池里有多少账号的代理包含这段字符，以及涉及哪些代理地址。
+
+    给「批量改绑」弹窗的「查询」按钮用：用户填原代理 IP，
+    先看清楚会动多少个号、是不是都在同一个代理上，再决定要不要改。
+    """
+    from services.account_service import account_service
+
+    text = _proxy_hint(hint, "原代理").lower()
+    buckets: dict[str, int] = {}
+    for item in account_service.list_accounts():
+        proxy = str(item.get("proxy") or "").strip()
+        if proxy and text in proxy.lower():
+            buckets[proxy] = buckets.get(proxy, 0) + 1
+    ordered = sorted(buckets.items(), key=lambda kv: -kv[1])
+    return {
+        "count": sum(buckets.values()),
+        "proxies": [{"proxy": proxy, "count": count} for proxy, count in ordered],
+    }
+
+
+def rebind_accounts_by_proxy(old_hint: str, new_hint: str) -> dict[str, Any]:
+    """按「原代理片段 → 新代理片段」批量改绑号池账号的代理。
+
+    流程（顺序即正确性）：
+      1. 用「新代理」片段在代理池里定位**唯一**一条静态代理（0 条/多条都报错）
+      2. 找出 proxy 含「原代理」片段的账号（已经是目标代理的跳过）
+      3. **原子占坑**：一条条件 UPDATE 占 N 个绑定名额，占不上就整批拒绝
+      4. 逐个把账号 proxy 改成目标地址（内存 + 单行落库）
+      5. 按旧地址分组归还名额
+
+    为什么先占后放：如果先放旧的、再发现新名额不够，就改了一半、名额全乱。
+    """
+    from services.account_service import account_service
+    from services.log_service import LOG_TYPE_ACCOUNT, log_service
+    from services.storage import register_store as store
+
+    old_text = _proxy_hint(old_hint, "原代理")
+    new_text = _proxy_hint(new_hint, "新代理")
+
+    needle = new_text.lower()
+    candidates = [
+        item
+        for item in store.list_proxies()
+        if item.get("proxy_type") == "static"
+        and needle in str(item.get("proxy") or "").lower()
+    ]
+    if not candidates:
+        raise ValueError(
+            "代理池里没有匹配「新代理」的静态代理 —— 请先在代理池里添加它，再回来改绑"
+        )
+    if len(candidates) > 1:
+        sample = "；".join(str(item.get("proxy"))[:70] for item in candidates[:3])
+        raise ValueError(
+            f"「新代理」匹配到 {len(candidates)} 条静态代理，请填写更完整的地址（如 host:port）：{sample}"
+        )
+    target_row = candidates[0]
+    target = str(target_row.get("proxy") or "").strip()
+    if not bool(target_row.get("enabled")):
+        raise ValueError("目标代理已停用 —— 请先在代理池里启用它")
+
+    lower_old = old_text.lower()
+    should_move: list[dict[str, Any]] = []
+    for item in account_service.list_accounts():
+        proxy = str(item.get("proxy") or "").strip()
+        if proxy and lower_old in proxy.lower() and proxy != target:
+            should_move.append(item)
+
+    if not should_move:
+        return {
+            "updated": 0,
+            "target": target,
+            "released": {},
+            "message": "没有需要改绑的账号（<原代理> 没有匹配到任何账号）",
+        }
+
+    # ── 3. 先整批占坑 ──
+    if not store.reserve_bind_slots(target, len(should_move)):
+        row = store.find_proxy(target) or {}
+        remaining = row.get("bind_remaining", 0)
+        remaining_text = "不限" if remaining == -1 else str(remaining)
+        raise ValueError(
+            f"目标代理绑定名额不足：需要 {len(should_move)} 个，当前剩余 {remaining_text} 个 —— "
+            f"请先在代理池里调大「绑定上限」，或先释放其它账号"
+        )
+
+    # ── 4. 逐个改账号 ──
+    moved: list[tuple[str, str]] = []
+    try:
+        for item in should_move:
+            token = str(item.get("access_token") or "")
+            old_proxy = str(item.get("proxy") or "")
+            if account_service.update_account(token, {"proxy": target}, quiet=True):
+                moved.append((token, old_proxy))
+    finally:
+        unused = len(should_move) - len(moved)
+        if unused > 0:
+            # 没改成的那些名额立刻还回去，别占着
+            store.release_bind_slots(target, unused)
+
+    # ── 5. 按旧地址归还名额 ──
+    released: dict[str, int] = {}
+    for _, old_proxy in moved:
+        if store.is_static_proxy(old_proxy):
+            released[old_proxy] = released.get(old_proxy, 0) + 1
+    for old_proxy, count in released.items():
+        store.release_bind_slots(old_proxy, count)
+
+    log_service.add(
+        LOG_TYPE_ACCOUNT,
+        f"批量改绑代理：{len(moved)} 个账号",
+        {
+            "old_hint": old_text,
+            "target": target,
+            "released": {proxy[:80]: count for proxy, count in released.items()},
+        },
+    )
+    return {
+        "updated": len(moved),
+        "target": target,
+        "released": released,
+        "message": f"已把 {len(moved)} 个账号改绑到 {target[:60]}",
+    }
+
+
 def pool_proxy_of_email(email: str) -> str:
     """这个号**已经**在号池里时，返回它在号池里现绑的代理（没有则空串）。
 

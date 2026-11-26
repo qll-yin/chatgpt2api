@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps } from "react";
 import {
+  ArrowLeftRight,
   Ban,
   CheckCircle2,
   ChevronLeft,
@@ -43,11 +44,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  countAccountsByProxy,
   deleteAccounts,
   fetchAccounts,
   fetchModels,
   fetchRefreshProgress,
   fetchReLoginProgress,
+  rebindAccountsProxy,
   reLoginAccounts,
   refreshAccounts,
   testProxy,
@@ -187,6 +190,16 @@ function AccountsPageContent() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
   const [isRelogining, setIsRelogining] = useState(false);
+  // ── 批量改绑代理 ──
+  const [proxyDialogOpen, setProxyDialogOpen] = useState(false);
+  const [oldProxyHint, setOldProxyHint] = useState("");
+  const [newProxyHint, setNewProxyHint] = useState("");
+  const [isCountingProxy, setIsCountingProxy] = useState(false);
+  const [isRebindingProxy, setIsRebindingProxy] = useState(false);
+  const [proxyCountResult, setProxyCountResult] = useState<{
+    count: number;
+    proxies: Array<{ proxy: string; count: number }>;
+  } | null>(null);
   const [progress, setProgress] = useState<{
     visible: boolean;
     current: number;
@@ -325,6 +338,49 @@ function AccountsPageContent() {
       toast.error(message);
     } finally {
       setIsDeleting(false);
+    }
+  };
+
+  const handleCountByProxy = async () => {
+    const hint = oldProxyHint.trim();
+    if (hint.length < 3) {
+      toast.error("请至少输入 3 个字符（比如 IP 片段）");
+      return;
+    }
+    setIsCountingProxy(true);
+    try {
+      const data = await countAccountsByProxy(hint);
+      setProxyCountResult(data);
+      if (data.count === 0) {
+        toast.info("没有账号的代理包含这段字符");
+      }
+    } catch (error) {
+      setProxyCountResult(null);
+      toast.error(error instanceof Error ? error.message : "查询失败");
+    } finally {
+      setIsCountingProxy(false);
+    }
+  };
+
+  const handleRebindProxy = async () => {
+    const oldHint = oldProxyHint.trim();
+    const newHint = newProxyHint.trim();
+    if (oldHint.length < 3 || newHint.length < 3) {
+      toast.error("原代理和新代理都至少输入 3 个字符");
+      return;
+    }
+    setIsRebindingProxy(true);
+    try {
+      const result = await rebindAccountsProxy(oldHint, newHint);
+      toast.success(result.message || `已改绑 ${result.updated} 个账号`);
+      setProxyDialogOpen(false);
+      setProxyCountResult(null);
+      setNewProxyHint("");
+      await loadAccounts(true);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "改绑失败");
+    } finally {
+      setIsRebindingProxy(false);
     }
   };
 
@@ -778,6 +834,108 @@ function AccountsPageContent() {
         </div>
       )}
 
+      <Dialog open={proxyDialogOpen} onOpenChange={setProxyDialogOpen}>
+        <DialogContent className="max-w-[min(94vw,580px)] rounded-2xl p-6">
+          <DialogHeader className="gap-2">
+            <DialogTitle>批量改绑代理</DialogTitle>
+            <DialogDescription>
+              按「原代理」片段匹配号池里的账号，统一改成「新代理」。
+              新代理必须已经在代理池里，且类型是「静态」。
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-5">
+            <div className="space-y-2">
+              <div className="text-sm font-medium text-stone-700 dark:text-stone-200">
+                原代理（IP / host 片段）
+              </div>
+              <div className="flex gap-2">
+                <Input
+                  value={oldProxyHint}
+                  onChange={(event) => {
+                    setOldProxyHint(event.target.value);
+                    setProxyCountResult(null);
+                  }}
+                  placeholder="例如 1.23.45.67"
+                />
+                <Button
+                  variant="secondary"
+                  className="shrink-0"
+                  onClick={() => void handleCountByProxy()}
+                  disabled={isCountingProxy || oldProxyHint.trim().length < 3}
+                >
+                  {isCountingProxy ? (
+                    <LoaderCircle className="size-4 animate-spin" />
+                  ) : (
+                    <Search className="size-4" />
+                  )}
+                  查询
+                </Button>
+              </div>
+              {proxyCountResult ? (
+                <div className="rounded-xl bg-stone-50 px-3 py-2 text-xs text-stone-600 dark:bg-white/5 dark:text-stone-300">
+                  <div>
+                    匹配{" "}
+                    <span className="font-semibold text-stone-900 dark:text-stone-100">
+                      {proxyCountResult.count}
+                    </span>{" "}
+                    个账号
+                  </div>
+                  {proxyCountResult.proxies.length > 0 ? (
+                    <div className="mt-1 space-y-0.5 text-stone-500 dark:text-stone-400">
+                      {proxyCountResult.proxies.slice(0, 5).map((item) => (
+                        <div key={item.proxy} className="truncate" title={item.proxy}>
+                          {item.proxy} · {item.count} 个
+                        </div>
+                      ))}
+                      {proxyCountResult.proxies.length > 5 ? (
+                        <div>…另有 {proxyCountResult.proxies.length - 5} 条代理</div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-sm font-medium text-stone-700 dark:text-stone-200">
+                新代理（IP / host 片段）
+              </div>
+              <Input
+                value={newProxyHint}
+                onChange={(event) => setNewProxyHint(event.target.value)}
+                placeholder="例如 8.90.12.34（需已添加到代理池）"
+              />
+              <p className="text-xs text-stone-500 dark:text-stone-400">
+                改绑会给新代理占用绑定名额（名额不够会整批拒绝，一个都不改）；
+                原代理占用的名额会同时归还。
+              </p>
+            </div>
+          </div>
+
+          <DialogFooter className="gap-2">
+            <Button
+              variant="secondary"
+              onClick={() => setProxyDialogOpen(false)}
+              disabled={isRebindingProxy}
+            >
+              取消
+            </Button>
+            <Button
+              onClick={() => void handleRebindProxy()}
+              disabled={isRebindingProxy || newProxyHint.trim().length < 3}
+            >
+              {isRebindingProxy ? (
+                <LoaderCircle className="size-4 animate-spin" />
+              ) : (
+                <ArrowLeftRight className="size-4" />
+              )}
+              确认改绑
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={Boolean(editingAccount)} onOpenChange={(open) => (!open ? setEditingAccount(null) : null)}>
         <DialogContent showCloseButton={false} className="max-w-[min(94vw,760px)] rounded-2xl p-6">
           <DialogHeader className="gap-2">
@@ -1025,6 +1183,15 @@ function AccountsPageContent() {
                 >
                   {isDeleting ? <LoaderCircle className="size-4 animate-spin" /> : <Trash2 className="size-4" />}
                   删除所选
+                </Button>
+                <Button
+                  variant="ghost"
+                  className="h-8 rounded-lg px-3 text-sky-600 hover:bg-sky-50 hover:text-sky-700"
+                  onClick={() => setProxyDialogOpen(true)}
+                  title="按原代理 IP 片段批量把账号改绑到新代理"
+                >
+                  <ArrowLeftRight className="size-4" />
+                  批量改绑代理
                 </Button>
                 {selectedIds.length > 0 ? (
                   <span className="rounded-lg bg-stone-100 px-2.5 py-1 text-xs font-medium text-stone-600">
