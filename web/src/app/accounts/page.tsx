@@ -839,15 +839,15 @@ function AccountsPageContent() {
           <DialogHeader className="gap-2">
             <DialogTitle>批量改绑代理</DialogTitle>
             <DialogDescription>
-              按「原代理」片段匹配号池里的账号，统一改成「新代理」。
-              新代理必须已经在代理池里，且类型是「静态」。
+              按「原代理」的完整 IP（或完整地址）匹配号池里的账号，统一改成「新代理」。
+              不做模糊匹配 —— 填 1.2.3.4 不会命中 1.2.3.45。新代理必须是代理池里的静态代理。
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-5">
             <div className="space-y-2">
               <div className="text-sm font-medium text-stone-700 dark:text-stone-200">
-                原代理（IP / host 片段）
+                原代理（完整 IP）
               </div>
               <div className="flex gap-2">
                 <Input
@@ -856,7 +856,7 @@ function AccountsPageContent() {
                     setOldProxyHint(event.target.value);
                     setProxyCountResult(null);
                   }}
-                  placeholder="例如 1.23.45.67"
+                  placeholder="完整 IP，例如 1.23.45.67"
                 />
                 <Button
                   variant="secondary"
@@ -899,12 +899,12 @@ function AccountsPageContent() {
 
             <div className="space-y-2">
               <div className="text-sm font-medium text-stone-700 dark:text-stone-200">
-                新代理（IP / host 片段）
+                新代理（完整 IP）
               </div>
               <Input
                 value={newProxyHint}
                 onChange={(event) => setNewProxyHint(event.target.value)}
-                placeholder="例如 8.90.12.34（需已添加到代理池）"
+                placeholder="完整 IP，例如 8.90.12.34（需已加入代理池）"
               />
               <p className="text-xs text-stone-500 dark:text-stone-400">
                 改绑会给新代理占用绑定名额（名额不够会整批拒绝，一个都不改）；
@@ -1188,7 +1188,7 @@ function AccountsPageContent() {
                   variant="ghost"
                   className="h-8 rounded-lg px-3 text-sky-600 hover:bg-sky-50 hover:text-sky-700"
                   onClick={() => setProxyDialogOpen(true)}
-                  title="按原代理 IP 片段批量把账号改绑到新代理"
+                  title="按原代理 IP 批量把账号改绑到新代理"
                 >
                   <ArrowLeftRight className="size-4" />
                   批量改绑代理

@@ -77,6 +77,35 @@ class CountByHintTests(unittest.TestCase):
         with mock.patch("services.account_service.account_service", fake):
             self.assertEqual(register_service.count_accounts_by_proxy_hint("1.2.3.4")["count"], 0)
 
+    def test_matching_is_exact_not_substring(self):
+        """完整匹配：1.2.3.4 不能把 1.2.3.45 / 11.2.3.4 也算进来。
+
+        用户实测反馈：子串匹配太宽泛，很容易误改别人的号。
+        """
+        fake = FakeAccountService(
+            [
+                _acc("hit", "http://user:pass@1.2.3.4:8000"),
+                _acc("longer", "http://user:pass@1.2.3.45:8000"),
+                _acc("prefixed", "http://user:pass@11.2.3.4:8000"),
+            ]
+        )
+        with mock.patch("services.account_service.account_service", fake):
+            data = register_service.count_accounts_by_proxy_hint("1.2.3.4")
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["proxies"][0]["proxy"], "http://user:pass@1.2.3.4:8000")
+
+    def test_full_url_matches_exactly(self):
+        fake = FakeAccountService(
+            [
+                _acc("a", "http://user:pass@1.2.3.4:8000"),
+                _acc("b", "http://user:pass@1.2.3.4:9000"),
+            ]
+        )
+        with mock.patch("services.account_service.account_service", fake):
+            data = register_service.count_accounts_by_proxy_hint("http://user:pass@1.2.3.4:8000")
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["proxies"][0]["proxy"], "http://user:pass@1.2.3.4:8000")
+
     def test_too_short_hint_rejected(self):
         with self.assertRaises(ValueError):
             register_service.count_accounts_by_proxy_hint("1.")

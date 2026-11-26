@@ -29,6 +29,7 @@ import threading
 import time
 import uuid
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -258,19 +259,51 @@ def _proxy_hint(text: str, label: str) -> str:
     return value
 
 
+def _proxy_host(proxy: str) -> str:
+    """从代理地址里取出 host（IP 或域名）；取不到就返回空串。"""
+    text = str(proxy or "").strip()
+    if not text:
+        return ""
+    candidate = text if "://" in text else f"http://{text}"
+    try:
+        return str(urlparse(candidate).hostname or "").strip().lower()
+    except ValueError:
+        return ""
+
+
+def _proxy_matches(proxy: str, hint: str) -> bool:
+    """**完整匹配**（不做子串）。
+
+    用户实测反馈：子串匹配太宽泛 —— 填 `1.2.3.4` 会把 `1.2.3.45`、
+    `11.2.3.4` 一起选中，很容易误改别人的号。
+
+    规则：
+      · 输入是完整地址（含 `://`）→ 整串精确相等
+      · 输入只是 IP / host → 从代理地址里解析出 host，要求**完全相等**
+        （`1.2.3.4` 命中 `http://user:pass@1.2.3.4:8000`，不命中 `1.2.3.45`）
+    """
+    target = str(proxy or "").strip()
+    needle = str(hint or "").strip()
+    if not target or not needle:
+        return False
+    if "://" in needle:
+        return target.lower() == needle.lower()
+    return _proxy_host(target) == needle.lower()
+
+
 def count_accounts_by_proxy_hint(hint: str) -> dict[str, Any]:
-    """查询号池里有多少账号的代理包含这段字符，以及涉及哪些代理地址。
+    """查询号池里有多少账号的代理**就是**这个 IP / 地址，以及涉及哪些代理地址。
 
     给「批量改绑」弹窗的「查询」按钮用：用户填原代理 IP，
     先看清楚会动多少个号、是不是都在同一个代理上，再决定要不要改。
     """
     from services.account_service import account_service
 
-    text = _proxy_hint(hint, "原代理").lower()
+    text = _proxy_hint(hint, "原代理")
     buckets: dict[str, int] = {}
     for item in account_service.list_accounts():
         proxy = str(item.get("proxy") or "").strip()
-        if proxy and text in proxy.lower():
+        if proxy and _proxy_matches(proxy, text):
             buckets[proxy] = buckets.get(proxy, 0) + 1
     ordered = sorted(buckets.items(), key=lambda kv: -kv[1])
     return {
@@ -298,12 +331,12 @@ def rebind_accounts_by_proxy(old_hint: str, new_hint: str) -> dict[str, Any]:
     old_text = _proxy_hint(old_hint, "原代理")
     new_text = _proxy_hint(new_hint, "新代理")
 
-    needle = new_text.lower()
+    needle = new_text
     candidates = [
         item
         for item in store.list_proxies()
         if item.get("proxy_type") == "static"
-        and needle in str(item.get("proxy") or "").lower()
+        and _proxy_matches(str(item.get("proxy") or ""), needle)
     ]
     if not candidates:
         raise ValueError(
@@ -319,11 +352,10 @@ def rebind_accounts_by_proxy(old_hint: str, new_hint: str) -> dict[str, Any]:
     if not bool(target_row.get("enabled")):
         raise ValueError("目标代理已停用 —— 请先在代理池里启用它")
 
-    lower_old = old_text.lower()
     should_move: list[dict[str, Any]] = []
     for item in account_service.list_accounts():
         proxy = str(item.get("proxy") or "").strip()
-        if proxy and lower_old in proxy.lower() and proxy != target:
+        if proxy and _proxy_matches(proxy, old_text) and proxy != target:
             should_move.append(item)
 
     if not should_move:
