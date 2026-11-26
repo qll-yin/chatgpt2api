@@ -260,7 +260,8 @@ export function BatchRegisterPanel() {
           return;
         }
         if (kind === "circuit_break") {
-          pushLog("run", `批次已暂停：${String(data.reason ?? "")}`, "error");
+          // 熔断现在是「停批」而不是「暂停」，reason 文案里已经说明原因和计数
+          pushLog("run", String(data.reason ?? "批次已停止"), "error");
           return;
         }
         if (kind === "run_event") {

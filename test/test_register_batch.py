@@ -99,12 +99,47 @@ class BatchControllerTests(unittest.TestCase):
         #    等资源状态下 pause() 返回 ok=False 是**正确**行为
         #    （「当前在等资源，没在跑，不用暂停」）。
         self.controller._state = register_batch.AutoLoopState.RUNNING
-        paused = self.controller.pause()
-        self.assertTrue(paused["ok"])
-        self.assertEqual(self.controller.status()["state"], "paused")
-        resumed = self.controller.resume()
-        self.assertTrue(resumed["ok"])
-        self.controller.stop()
+        # resume 现在要求「确实还有 worker 在跑」——空壳暂停会被收敛成 stopped。
+        # 这里补一个存活标记，模拟「暂停时 worker 原地在等」的正常场景。
+        batch_id = str(self.controller._options.get("batch_id") or "")
+        self.controller._alive_workers.add((batch_id, 99))
+        try:
+            paused = self.controller.pause()
+            self.assertTrue(paused["ok"])
+            self.assertEqual(self.controller.status()["state"], "paused")
+            resumed = self.controller.resume()
+            self.assertTrue(resumed["ok"])
+            self.assertEqual(self.controller.status()["state"], "running")
+        finally:
+            self.controller._alive_workers.clear()
+            self.controller.stop()
+
+    def test_resume_without_workers_converges_to_stopped(self):
+        """暂停但 worker 已经全退出 → resume 不能假装恢复，要收敛成 stopped。
+
+        用户实测：批次卡在「已暂停」105 分钟，点停止也没反应 ——
+        因为没有 worker 会「跑完」，stop 的「等当前 worker 跑完」永远等不到。
+        """
+        self.controller._state = register_batch.AutoLoopState.PAUSED
+        self.controller._pause_event.set()
+        self.controller._alive_workers.clear()
+
+        result = self.controller.resume()
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.controller.status()["state"], "stopped")
+        self.assertFalse(self.controller._pause_event.is_set())
+
+    def test_stop_when_paused_without_workers_is_immediate(self):
+        """暂停 + 没有 worker 时，点停止必须立刻生效（不能等一个不存在的 worker）。"""
+        self.controller._state = register_batch.AutoLoopState.PAUSED
+        self.controller._pause_event.set()
+        self.controller._alive_workers.clear()
+
+        result = self.controller.stop()
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.controller.status()["state"], "stopped")
 
     def test_stop_when_idle(self):
         result = self.controller.stop()
@@ -131,7 +166,13 @@ class CircuitBreakTests(unittest.TestCase):
     def test_network_errors_trigger_break(self):
         for _ in range(3):
             self.controller._record_finish(False, "network")
-        self.assertEqual(self.controller.status()["state"], "paused")
+        # ⚠️ 语义变更（2026-11-26）：熔断是**停批**，不再是暂停。
+        #    以前设 PAUSED，但触发熔断的 worker 紧接着就退出了，
+        #    留下一个「没有任何 worker 的暂停」—— settle 不收敛、
+        #    stop() 只说「等 worker 跑完」、resume() 也没人干活，直接卡死。
+        self.assertEqual(self.controller.status()["state"], "stopped")
+        self.assertTrue(self.controller._stop_event.is_set())
+        self.assertIn("网络/环境错误", self.controller.status()["last_message"])
 
     def test_cf_blocked_does_not_trigger_break(self):
         for _ in range(5):

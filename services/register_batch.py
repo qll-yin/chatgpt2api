@@ -243,6 +243,9 @@ class AutoLoopController:
             self._attempts = 0
             self._last_fail_reason = ""
             self._worker_status.clear()
+            # 新批次的 worker 列表从空开始 —— 旧批次的线程可能还在收尾，
+            # 但它们的 batch_id 不同，由 _alive_workers 的守卫隔离。
+            self._workers = []
             # ⚠️ 不清 _alive_workers —— 旧批次的 worker 可能还活着，
             #    它们带着自己的 batch_id，判定时会自动隔离。
             self._consecutive_network_fails = 0
@@ -356,35 +359,55 @@ class AutoLoopController:
         self._broadcast("state", self._snapshot())
         return {"ok": True, "state": self._state}
 
-    def resume(self) -> dict:
-        with self._lock:
-            if self._state != AutoLoopState.PAUSED:
-                return {"ok": False, "error": f"当前 state={self._state}，不可恢复"}
-            self._pause_event.clear()
-            self._state = AutoLoopState.RUNNING
-            self._finished_at = 0.0
-            self._last_message = "已恢复"
-        self._broadcast("state", self._snapshot())
-        return {"ok": True, "state": self._state}
-
     def stop(self) -> dict:
         with self._lock:
             if self._state == AutoLoopState.STOPPED:
                 return {"ok": False, "error": "没在跑"}
             self._stop_event.set()
             self._pause_event.clear()
-            # ⚠️ 「等待中」时**立刻**置为 stopped。
-            #    等资源的时候没有任何注册在跑，再等 worker 退出是白等 ——
-            #    用户点了停止却看着状态卡在「等待中」，会以为没点生效。
-            if self._state == AutoLoopState.WAITING:
+            # ⚠️ 「等待中」或「没有任何 worker 在运行」时**立刻**置为 stopped。
+            #    等资源的时候没有注册在跑，再等 worker 退出是白等；
+            #    更糟的是「暂停但 worker 已经全退出」的情况 —— 以前这里只说
+            #    「已请求停止（当前 worker 跑完才生效）」，可根本没有 worker 会跑完，
+            #    用户点停止毫无反应，只能卡在那里（实测 105 分钟）。
+            cur_batch = str(self._options.get("batch_id") or "")
+            alive = any(bid == cur_batch for bid, _ in self._alive_workers)
+            if self._state == AutoLoopState.WAITING or not alive:
                 self._state = AutoLoopState.STOPPED
                 if not self._finished_at:
                     self._finished_at = time.time()
-                self._last_message = "已停止"
+                self._last_message = self._stop_reason or "已停止"
             else:
                 self._last_message = "已请求停止（当前 worker 跑完才生效）"
         self._broadcast("state", self._snapshot())
         return {"ok": True}
+
+    def resume(self) -> dict:
+        with self._lock:
+            if self._state != AutoLoopState.PAUSED:
+                return {"ok": False, "error": f"当前 state={self._state}，不可恢复"}
+            cur_batch = str(self._options.get("batch_id") or "")
+            alive = any(bid == cur_batch for bid, _ in self._alive_workers)
+            if not alive:
+                # ⚠️ 暂停但已没有 worker —— 「恢复」只会把状态改成 running，
+                #    却没有线程去注册，用户会以为恢复了、其实什么都没发生。
+                #    直接收敛成 stopped，让他重新开始。
+                self._pause_event.clear()
+                self._state = AutoLoopState.STOPPED
+                if not self._finished_at:
+                    self._finished_at = time.time()
+                self._last_message = "批次已实际结束（没有 worker 在运行），请重新开始"
+                ended = True
+            else:
+                self._pause_event.clear()
+                self._state = AutoLoopState.RUNNING
+                self._finished_at = 0.0
+                self._last_message = "已恢复"
+                ended = False
+        self._broadcast("state", self._snapshot())
+        if ended:
+            return {"ok": False, "error": "没有 worker 在运行，批次已结束，请重新开始"}
+        return {"ok": True, "state": self._state}
 
     def status(self) -> dict:
         return self._snapshot()
@@ -818,17 +841,28 @@ class AutoLoopController:
             return
 
         if trigger_break:
+            # ⚠️ 熔断**直接停批**，不再设 PAUSED。
+            #    原实现设 PAUSED，但触发熔断的调用点紧接着就让 worker 退出了 ——
+            #    结果是一个「没有任何 worker 的暂停」：
+            #      · settle 见 PAUSED 直接 return，永远不收敛；
+            #      · stop() 对 PAUSED 只说「等当前 worker 跑完」，可没有 worker；
+            #      · resume() 把状态改回 RUNNING 也不会有人干活。
+            #    用户实测就是「卡 105 分钟、点停止也没反应」。
+            #    停成 stopped 后自动补充能重新拉起，用户点「开始」也能重跑。
             with self._lock:
-                self._pause_event.set()
-                self._state = AutoLoopState.PAUSED
-                self._last_break_reason = (
-                    f"连续 {self._consecutive_network_fails} 次网络/环境错误，"
-                    f"自动暂停（号已自动 release，请检查代理后点恢复）"
-                )
-                self._last_message = self._last_break_reason
                 self._consecutive_network_fails = 0
-            logger.warning(self._last_break_reason)
-            self._broadcast("circuit_break", {"reason": self._last_break_reason})
+                self._stop_reason = (
+                    f"连续 {self._circuit_break_threshold} 次网络/环境错误，"
+                    f"已停止本批次（成功 {self._registered_ok} / 失败 {self._registered_fail}）"
+                )
+                self._state = AutoLoopState.STOPPED
+                self._stop_event.set()
+                self._last_message = self._stop_reason
+                if not self._finished_at:
+                    self._finished_at = time.time()
+            logger.warning(self._stop_reason)
+            self._broadcast("circuit_break", {"reason": self._stop_reason})
+            self._broadcast("state", self._snapshot())
 
     def _manage_loop(self):
         """主控线程：启动 worker，等所有 worker 结束，更新最终状态。"""
@@ -839,20 +873,19 @@ class AutoLoopController:
         #    但新批次其实正在跑。
         my_batch = str(self._options.get("batch_id") or "")
         try:
-            workers = []
             for wid in range(self._concurrency):
-                t = threading.Thread(
-                    target=self._worker_loop, args=(wid,),
-                    daemon=True, name=f"auto-loop-worker-{wid}",
-                )
-                t.start()
-                workers.append(t)
+                self._spawn_worker(wid)
                 # 每个 worker 之间错开 1s 启动，避免同时打 OpenAI
                 time.sleep(1.0)
-            self._workers = workers
             # 等所有 worker 退出
-            for t in workers:
-                t.join()
+            # ⚠️ worker 因「重试次数用尽」退出后**不会**补人（用户明确要求：
+            #    次数都用尽了就该收工），所以这里等着它们全部结束即可。
+            while True:
+                with self._lock:
+                    alive = [t for t in self._workers if t.is_alive()]
+                if not alive:
+                    break
+                time.sleep(1.0)
         except Exception as e:
             logger.exception(f"manage_loop 异常: {e}")
         finally:
@@ -860,26 +893,22 @@ class AutoLoopController:
             with self._lock:
                 stale = str(self._options.get("batch_id") or "") != my_batch
                 if not stale:
-                    if self._pause_event.is_set():
-                        # ⚠️ 因为「暂停」退出的 worker，批次要停在「已暂停」——
-                        #    否则 resume() 只接受 paused，用户点「继续」会被告知
-                        #    「当前 state=stopped，不可恢复」，等于暂停之后只能重开。
-                        #    注意：代理全黑**不再**走暂停了（会自己等恢复，
-                        #    等不到就停批），这里只剩用户手动点暂停的情况。
-                        self._state = AutoLoopState.PAUSED
-                        self._worker_status.clear()
-                        if not self._last_message:
-                            self._last_message = "已暂停"
-                    else:
-                        self._state = AutoLoopState.STOPPED
-                        if not self._finished_at:
-                            self._finished_at = time.time()
-                        self._worker_status.clear()
-                        # 有明确停批原因（代理全黑等到超时）就别覆盖成
-                        # 「已停止（成功 X / 失败 Y）」，否则用户看不出为什么停
-                        self._last_message = self._stop_reason or (
-                            f"已停止（成功 {self._registered_ok} / 失败 {self._registered_fail}）"
-                        )
+                    # ⚠️ 能走到这里说明**所有 worker 都已经 join 结束**了。
+                    #    所以即使 `_pause_event` 还置着，也一定是「空壳暂停」
+                    #    （正常的手动暂停，worker 会原地等 pause_event，不会退出）。
+                    #    以前这里保留 PAUSED，结果用户点「停止」只得到
+                    #    「已请求停止（当前 worker 跑完才生效）」—— 已经没有 worker 了，
+                    #    永远等不到，实测卡死 105 分钟。
+                    self._state = AutoLoopState.STOPPED
+                    self._pause_event.clear()
+                    if not self._finished_at:
+                        self._finished_at = time.time()
+                    self._worker_status.clear()
+                    # 有明确停批原因（代理全黑 / 熔断）就别覆盖成
+                    # 「已停止（成功 X / 失败 Y）」，否则用户看不出为什么停
+                    self._last_message = self._stop_reason or (
+                        f"已停止（成功 {self._registered_ok} / 失败 {self._registered_fail}）"
+                    )
             if stale:
                 logger.info("[auto-loop] 上一批 manage_loop 收尾（不影响当前批次）")
                 return
@@ -1680,11 +1709,17 @@ class AutoLoopController:
             #    还在等待的批次说成「已结束」，用户会以为白跑了。
             if self._state == AutoLoopState.WAITING:
                 return
-            # ⚠️ 「已暂停」也不收敛 —— 暂停时 worker 会跑完当前号就退出，
-            #    全部退出后如果收敛成 stopped，「继续」按钮就点不了了
-            #    （resume 只接受 paused）。
+            # ⚠️ 「已暂停」**不再**无条件保留。
+            #    以前这里直接 return，理由是「暂停时 worker 会跑完当前号再退出，
+            #    收敛成 stopped 就点不了继续」。但当 worker 已经**全部退出**时
+            #    （熔断 / 异常），没有任何线程会执行 resume 后的注册 ——
+            #    停在这里只会让用户连「停止」都点不动（实测卡死 105 分钟）。
+            #    正常的手动暂停，worker 是原地等 `_pause_event`（不会退出），
+            #    所以走不到这里；能走到这里的 paused 一定是「空壳暂停」。
             if self._state == AutoLoopState.PAUSED:
-                return
+                self._pause_event.clear()
+                if not self._stop_reason:
+                    self._stop_reason = "批次已结束（暂停时没有 worker 在运行）"
             self._state = AutoLoopState.STOPPED
             # ⚠️ _finished_at 只在**第一次**结束时设置 —— 后面还有
             #    _manage_loop 的 finally 和 stop() 都会再写一次，
@@ -1696,6 +1731,17 @@ class AutoLoopController:
             )
         logger.info("[auto-loop] 所有 worker 已退出，状态收敛为 stopped")
         self._broadcast("state", self._snapshot())
+
+    def _spawn_worker(self, worker_id: int) -> threading.Thread:
+        """起一个 worker 线程并登记到 _workers（供 manage_loop 统一 join）。"""
+        t = threading.Thread(
+            target=self._worker_loop, args=(worker_id,),
+            daemon=True, name=f"auto-loop-worker-{worker_id}",
+        )
+        t.start()
+        with self._lock:
+            self._workers.append(t)
+        return t
 
     def _refresh_pool_quota_async(self) -> None:
         """批量结束后统一刷新号池额度（后台线程）。"""

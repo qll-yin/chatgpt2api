@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.11.9 - 2026-11-26
+
++ [修复] **批次卡死：显示「已暂停」但没有任何 worker，点停止也没反应**（用户实测：目标 10、成功 3、共试 24 遍，最后失败原因「网络/代理不通」，卡了 105 分钟）。三层原因叠在一起：
+  · 熔断（连续 3 次 network 错误）把状态设成 `paused`，而**触发熔断的 worker 紧接着就退出了** —— 留下一个「没有任何 worker 的暂停」；
+  · `_settle_if_all_workers_done` 见 `paused` 直接 return，永远不收敛；
+  · `stop()` 对 `paused` 只回「已请求停止（当前 worker 跑完才生效）」，可已经没有 worker 会跑完了。
+  修复：
+  · 熔断改为**直接停批**（`stopped`），原因（连续 N 次网络/环境错误 + 成功/失败数）写进状态栏和批次日志，「号池自动补充」可以重新拉起；
+  · `settle` 遇到「暂停但没有 worker」直接收敛成 `stopped`，不再挂着；
+  · `stop()` 在没有 worker 时**立即生效**；
+  · `resume()` 在没有 worker 时拒绝恢复并提示「批次已结束，请重新开始」（以前会假装恢复成 running，实际没人干活）。
++ [说明] **worker 重试次数用尽后仍然永久退出，不会补人** —— 按用户要求，次数用完就该收工。此时批次正常收敛为 `stopped`，是否重新开始交给「号池自动补充」或用户决定。
++ [测试] 新增 `test_resume_without_workers_converges_to_stopped`、`test_stop_when_paused_without_workers_is_immediate`；熔断用例改为断言 `stopped`（不再是 `paused`）。注册相关 196 例通过。
+
 ## 1.11.8 - 2026-11-20
 
 + [变更] **代理全被拦时直接停批，彻底移除等待机制**（用户要求）。1.11.7 的「原地等恢复、最多等 TTL + 60 秒」还是不够干脆：
