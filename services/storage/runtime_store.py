@@ -772,7 +772,25 @@ def list_logs(
         if end_ts is not None:
             stmt = stmt.where(LogModel.time_ts < end_ts)
         if email:
-            stmt = stmt.where(func.lower(LogModel.account_email).contains(email, autoescape=True))
+            # ⚠️ 两层兜底：先看独立列，再回落到 detail 全文。
+            #    失败日志里有一部分拿不到邮箱（异常在包装时丢了 account_email，
+            #    或者失败发生在分配账号之前），列是 NULL 但 detail 里可能还留着；
+            #    老数据（从 logs.jsonl 导入）也有只有 detail 没有列的情况。
+            #    只按列筛的话，用户会发现「同一个号能筛出成功的、筛不出失败的」。
+            escaped = (
+                email.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%"
+            stmt = stmt.where(
+                sa_or(
+                    func.lower(func.coalesce(LogModel.account_email, "")).like(
+                        pattern, escape="\\"
+                    ),
+                    func.lower(func.coalesce(LogModel.detail, "")).like(
+                        pattern, escape="\\"
+                    ),
+                )
+            )
         stmt = stmt.order_by(LogModel.time_ts.desc(), LogModel.id.desc()).limit(max(1, int(limit)))
         return [_log_from_row(row) for row in session.execute(stmt).scalars()]
 

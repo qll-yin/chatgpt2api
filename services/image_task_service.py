@@ -9,7 +9,7 @@ from typing import Any
 
 from services.config import DATA_DIR, config
 from services.content_filter import request_text
-from services.log_service import LOG_TYPE_CALL, log_service
+from services.log_service import LOG_TYPE_CALL, log_service, resolve_exception_email
 from services.protocol import openai_v1_image_edit, openai_v1_image_generations
 from services.protocol.conversation import effective_image_quality
 from services.storage import runtime_store as store
@@ -287,7 +287,12 @@ class ImageTaskService:
             )
         except Exception as exc:
             error_message = str(exc) or "image task failed"
-            account_email = _clean(getattr(exc, "account_email", ""))
+            # ⚠️ 沿着异常链找邮箱：异常被包装一次（`raise ... from`）就会把
+            #    account_email 丢在新异常上，导致「有号但失败」的记录没有邮箱，
+            #    日志页按邮箱筛不出失败记录。
+            account_email = _clean(
+                getattr(exc, "account_email", "") or resolve_exception_email(exc)
+            )
             conversation_id = _clean(getattr(exc, "conversation_id", ""))
             duration_ms = int((time.time() - started) * 1000)
             self._update_task(owner, task_id, status=TASK_STATUS_ERROR, error=error_message, data=[],

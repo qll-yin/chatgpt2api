@@ -64,6 +64,42 @@ class LogDatabaseTests(unittest.TestCase):
         # 命不中就空
         self.assertEqual(self.service.list(type="call", account_email="nobody"), [])
 
+    def test_filter_falls_back_to_detail_when_column_empty(self):
+        """account_email 列为空、但 detail 里还留着邮箱时也要能筛出来。
+
+        用户反馈：日志页按邮箱只能筛出成功的记录，失败的筛不出来。
+        原因是失败日志有一部分拿不到邮箱（异常被包装后丢了 account_email），
+        只按独立列筛就会漏掉整条记录。
+        """
+        from sqlalchemy import update
+
+        from services.storage.db import runtime_session_scope
+        from services.storage.runtime_models import LogModel
+
+        self.service.add("call", "调用失败", {"account_email": "lost@x.com", "status": "failed"})
+        with runtime_session_scope() as session:
+            session.execute(update(LogModel).values(account_email=None))
+
+        items = self.service.list(type="call", account_email="lost@x.com")
+        self.assertEqual(len(items), 1, "列丢了也要能从 detail 兜底筛出来")
+
+    def test_resolve_exception_email_follows_cause_chain(self):
+        """`raise ... from exc` 包装后，要从 cause 上把邮箱找回来。"""
+        from services.log_service import resolve_exception_email
+
+        class Wrapped(RuntimeError):
+            pass
+
+        inner = RuntimeError("upstream failed")
+        inner.account_email = "cause@x.com"  # type: ignore[attr-defined]
+        try:
+            try:
+                raise inner
+            except RuntimeError as exc:
+                raise Wrapped("image generation failed") from exc
+        except Wrapped as exc:
+            self.assertEqual(resolve_exception_email(exc), "cause@x.com")
+
     def test_filter_by_date_range(self):
         from services.storage import runtime_store as store
 

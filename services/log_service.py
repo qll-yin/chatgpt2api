@@ -293,6 +293,25 @@ def _collect_urls(value: object) -> list[str]:
     return urls
 
 
+def resolve_exception_email(exc: object) -> str:
+    """沿着异常链（`raise ... from ...`）找一个 `account_email`。
+
+    ⚠️ 为什么需要：失败日志要按账号邮箱筛，但异常经常被重新包装一次
+    （`raise ImageGenerationError(public_image_error_message(str(exc))) from exc`），
+    新异常没把 account_email 传下来 —— 结果「有号但失败」的记录也没有邮箱，
+    用户在日志管理里按邮箱只能筛出成功的。
+    """
+    seen: set[int] = set()
+    cur: object | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        email = str(getattr(cur, "account_email", "") or "").strip()
+        if email:
+            return email
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return ""
+
+
 def _collect_account_emails(value: object) -> list[str]:
     emails: list[str] = []
     if isinstance(value, dict):
@@ -416,14 +435,14 @@ class LoggedCall:
         try:
             result = await run_in_threadpool(handler, *args)
         except ImageGenerationError as exc:
-            self.log("调用失败", status="failed", error=str(exc), account_email=getattr(exc, "account_email", ""),
+            self.log("调用失败", status="failed", error=str(exc), account_email=resolve_exception_email(exc),
                      conversation_id=getattr(exc, "conversation_id", ""))
             return _image_error_response(exc)
         except HTTPException as exc:
             self.log("调用失败", status="failed", error=str(exc.detail))
             raise
         except Exception as exc:
-            self.log("调用失败", status="failed", error=str(exc), account_email=getattr(exc, "account_email", ""))
+            self.log("调用失败", status="failed", error=str(exc), account_email=resolve_exception_email(exc))
             if self.endpoint.startswith("/v1/images"):
                 return _image_error_response(exc)
             return _protocol_error_response(exc, 502, sse)
@@ -438,14 +457,14 @@ class LoggedCall:
         try:
             has_first, first = await run_in_threadpool(_next_item, result)
         except ImageGenerationError as exc:
-            self.log("调用失败", status="failed", error=str(exc), account_email=getattr(exc, "account_email", ""),
+            self.log("调用失败", status="failed", error=str(exc), account_email=resolve_exception_email(exc),
                      conversation_id=getattr(exc, "conversation_id", ""))
             return _image_error_response(exc)
         except HTTPException as exc:
             self.log("调用失败", status="failed", error=str(exc.detail))
             raise
         except Exception as exc:
-            self.log("调用失败", status="failed", error=str(exc), account_email=getattr(exc, "account_email", ""))
+            self.log("调用失败", status="failed", error=str(exc), account_email=resolve_exception_email(exc))
             if self.endpoint.startswith("/v1/images"):
                 return _image_error_response(exc)
             return _protocol_error_response(exc, 502, sse)
@@ -472,7 +491,7 @@ class LoggedCall:
                 status="failed",
                 error=str(exc),
                 urls=urls,
-                account_email=(account_emails[0] if account_emails else getattr(exc, "account_email", "")),
+                account_email=(account_emails[0] if account_emails else resolve_exception_email(exc)),
                 conversation_id=(conversation_ids[0] if conversation_ids else getattr(exc, "conversation_id", "")),
             )
             if self.endpoint.startswith("/v1/images") and not hasattr(exc, "to_openai_error"):
