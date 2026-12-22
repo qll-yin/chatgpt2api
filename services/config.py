@@ -789,6 +789,32 @@ class ConfigStore:
             return 15.0
 
     @property
+    def single_image_prompt_enabled(self) -> bool:
+        """用户请求 n=1 时是否追加「只生成 1 张」的固定提示词。"""
+        value = self.data.get("single_image_prompt_enabled", True)
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on"}
+        return bool(value)
+
+    @property
+    def single_image_prompt_suffix(self) -> str:
+        """n=1 时追加到提示词末尾的固定文案（可在系统设置里改）。"""
+        if "single_image_prompt_suffix" not in self.data or self.data.get("single_image_prompt_suffix") is None:
+            return (
+                "【生图数量】只生成1张图，不需要生成多张或对比图片，"
+                "也不需要问我要不要参考图等，根据提示词生成1张图片即可。"
+            )
+        return str(self.data.get("single_image_prompt_suffix") or "").strip()
+
+    @property
+    def single_image_hard_limit(self) -> bool:
+        """n=1 时后端只保留第一张结果（防上游返回多张导致额外扣费）。"""
+        value = self.data.get("single_image_hard_limit", True)
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on"}
+        return bool(value)
+
+    @property
     def custom_image_models(self) -> list[str]:
         """兼容旧配置；新版本由自动拉取的 image_models_cache 管理模型列表。"""
         return _normalize_custom_image_models(self.data.get("custom_image_models"))
@@ -1028,6 +1054,9 @@ class ConfigStore:
         data["image_models_updated_at"] = self.image_models_updated_at
         data["default_image_model"] = self.default_image_model
         data["image_parallel_generation"] = self.image_parallel_generation
+        data["single_image_prompt_enabled"] = self.single_image_prompt_enabled
+        data["single_image_prompt_suffix"] = self.single_image_prompt_suffix
+        data["single_image_hard_limit"] = self.single_image_hard_limit
         data["image_remove_conversation_after_result"] = self.image_remove_conversation_after_result
         data["auto_remove_invalid_accounts"] = self.auto_remove_invalid_accounts
         data["auto_remove_rate_limited_accounts"] = self.auto_remove_rate_limited_accounts

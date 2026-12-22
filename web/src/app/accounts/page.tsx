@@ -394,13 +394,18 @@ function AccountsPageContent() {
       setRefreshingTokens((prev) => new Set([...prev, accessTokens[0]]));
       try {
         const { progress_id } = await refreshAccounts(accessTokens);
+        const refreshState: { errors: Array<{ access_token: string; error: string }> } = { errors: [] };
         // 单账号：轮询等待完成
         await pollRefreshProgress(progress_id, (progress) => {
           if (progress.done && progress.result) {
+            refreshState.errors = progress.result.errors ?? [];
             setAccounts(progress.result.items);
             setSelectedIds((prev) => prev.filter((id) => progress.result!.items.some((item) => item.access_token === id)));
           }
         });
+        if (refreshState.errors.length > 0) {
+          toast.error(`刷新失败：${refreshState.errors[0].error || "未知错误"}`);
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : "刷新账户失败";
         toast.error(message);

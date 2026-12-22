@@ -219,6 +219,9 @@ function normalizeConfig(config: SettingsConfig): SettingsConfig {
     image_retention_days: Number(config.image_retention_days || 30),
     image_poll_timeout_secs: Number(config.image_poll_timeout_secs || 120),
     image_account_concurrency: Number(config.image_account_concurrency || 3),
+    single_image_prompt_enabled: Boolean(config.single_image_prompt_enabled !== false),
+    single_image_prompt_suffix: String(config.single_image_prompt_suffix ?? ""),
+    single_image_hard_limit: Boolean(config.single_image_hard_limit !== false),
     default_image_model: imageModels.includes(requestedDefaultImageModel)
       ? requestedDefaultImageModel
       : DEFAULT_IMAGE_MODEL,
@@ -357,6 +360,9 @@ type SettingsStore = {
   setImageRetentionDays: (value: string) => void;
   setImagePollTimeoutSecs: (value: string) => void;
   setImageAccountConcurrency: (value: string) => void;
+  setSingleImagePromptEnabled: (value: boolean) => void;
+  setSingleImagePromptSuffix: (value: string) => void;
+  setSingleImageHardLimit: (value: boolean) => void;
   setDefaultImageModel: (value: string) => void;
   setImageSettleEnabled: (value: boolean) => void;
   setImageCheckBeforeHitEnabled: (value: boolean) => void;
@@ -489,6 +495,9 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         image_retention_days: Math.max(1, Number(config.image_retention_days) || 30),
         image_poll_timeout_secs: Math.max(1, Number(config.image_poll_timeout_secs) || 120),
         image_account_concurrency: Math.max(1, Number(config.image_account_concurrency) || 3),
+        single_image_prompt_enabled: Boolean(config.single_image_prompt_enabled !== false),
+        single_image_prompt_suffix: String(config.single_image_prompt_suffix ?? "").trim(),
+        single_image_hard_limit: Boolean(config.single_image_hard_limit !== false),
         default_image_model: String(config.default_image_model || DEFAULT_IMAGE_MODEL).trim().toLowerCase(),
         image_settle_enabled: Boolean(config.image_settle_enabled !== false),
         image_check_before_hit_enabled: Boolean(config.image_check_before_hit_enabled !== false),
@@ -604,6 +613,18 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
   setImageAccountConcurrency: (value) => {
     set((state) => state.config ? { config: { ...state.config, image_account_concurrency: value } } : {});
+  },
+
+  setSingleImagePromptEnabled: (value) => {
+    set((state) => state.config ? { config: { ...state.config, single_image_prompt_enabled: value } } : {});
+  },
+
+  setSingleImagePromptSuffix: (value) => {
+    set((state) => state.config ? { config: { ...state.config, single_image_prompt_suffix: value } } : {});
+  },
+
+  setSingleImageHardLimit: (value) => {
+    set((state) => state.config ? { config: { ...state.config, single_image_hard_limit: value } } : {});
   },
 
   setDefaultImageModel: (value) => {

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.11.13 - 2026-12-22
+
++ [优化] **额度刷新收敛为 `conversation/init` 单接口**：不再并发请求 `/me`、`/conversation/init`、`/accounts/check` 三个接口，避免其中任意一个失败导致「额度刷不出来」；手动刷新失败时账号页直接提示原因（批量刷新结果里已有错误提示）。
++ [优化] **生图选号零远程校验**：取号只看本地 `status / quota / 在途 / 冷却`，不再每张图调用 `fetch_remote_info` 打三个上游接口；`refresh_access_token` 只按 token 临期触发。
++ [优化] **生图超时预算拆分**：`image_poll_timeout_secs` 从 prepare 完成后才开始计时（取号排队、上传、bootstrap、Sentinel、prepare 不占用），降低正常生图被误判超时的概率；首页 PoW 解析结果全局缓存 6 小时。
++ [优化] **定时 watcher 精简**：不再每 5 分钟刷新全部正常账号，只刷新限流号、临期 token 与零额度正常号。
++ [新增] **单图请求（n=1）限制**（系统设置 → 基础设置可配）：`single_image_prompt_enabled` / `single_image_prompt_suffix` / `single_image_hard_limit`；n=1 时追加固定提示词，向上游消息 metadata 传 `image_generation_settings{image_count:1, aspect_ratio}`，后端可硬截断只保留第一张。Codex 生图路径同样追加提示词并截断。
++ [优化] **批量注册入池逐号异步刷额度**：每成功入池一个账号就进入后台刷新队列（单 worker 串行、去重），不再等整批注册完成后统一刷；批次结束只兜底补刷尚未处理的号。手动导入到号池仍保持同步刷新。
++ [测试] 新增 `test/test_single_image_and_quota_refresh.py`（14 例）：init-only 刷新与失败原因、选号不远程校验、提示词/元数据/硬截断、预算从 prepare 后开始、bootstrap 缓存、逐号异步刷新。
+
 ## 1.11.12 - 2026-11-26
 
 + [变更] **批量改绑代理改为「完整匹配」**（用户反馈：子串匹配太宽泛）。以前填 `1.2.3.4` 会把 `1.2.3.45`、`11.2.3.4` 一起选中，很容易误改别人的号。

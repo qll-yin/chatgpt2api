@@ -148,8 +148,17 @@ class AutoLoopController:
         # 一共跑了多少遍完整流程（含重试）。用于前端显示「共尝试 N 遍」，
         # 与「失败数（按号算）」分开。
         self._attempts = 0
-        # 本次批量导入号池的 access_token —— 批量结束后统一刷额度用
+        # 本次批量导入号池的 access_token —— 批量结束后兜底刷新用
         self._imported_tokens: list[str] = []
+        # ── 入池后逐号异步刷额度 ──
+        # 注册成功一个就立刻入队刷新，不再等整批 30 个号全部注册完才统一刷。
+        # 队列 + 单后台线程：串行调用上游，既能让用户马上用到新号，又不会
+        # 几十个并发刷新把上游打出 429。
+        self._quota_refresh_queue: queue.Queue[str] = queue.Queue()
+        self._quota_refresh_pending: set[str] = set()
+        self._quota_refresh_done: set[str] = set()
+        self._quota_refresh_lock = threading.Lock()
+        self._quota_refresh_worker_started = False
         # 当前每个 worker 在跑啥（worker_id → email）
         self._worker_status: dict[int, dict] = {}
         # 活着的 worker（含还没进 run、正在 claim 的）。
@@ -913,11 +922,10 @@ class AutoLoopController:
                 logger.info("[auto-loop] 上一批 manage_loop 收尾（不影响当前批次）")
                 return
             self._broadcast("state", self._snapshot())
-            # 批量期间为了不拖慢 worker，入池时没刷额度。
-            # 这里统一刷一次 —— 后台线程跑，不阻塞管理线程。
-            # ⚠️ 代理全黑停批时已经在 _stop_batch_for_proxy_exhausted 里刷过，
-            #    这里跳过，免得同一批号被并发刷两遍（上游请求翻倍）。
-            if self._options.get("auto_import", True) and not self._stop_reason:
+            # 分批入池的号已经各自异步刷过；这里只兜底「还没排队/没刷到」的号
+            # （例如停批瞬间正在跑的那一遍刚刚入池）。_refresh_pool_quota_async
+            # 内部会跳过 pending / 已完成的 token，不会重复打上游。
+            if self._options.get("auto_import", True):
                 self._refresh_pool_quota_async()
 
     # ─────────────────── 流程级重试的三个辅助 ───────────────────
@@ -1743,20 +1751,89 @@ class AutoLoopController:
             self._workers.append(t)
         return t
 
+    def _refresh_single_account_quota(self, token: str) -> dict:
+        """刷新单个账号额度（单独拆出来方便测试替换）。"""
+        from services.account_service import account_service
+
+        return account_service.refresh_accounts([token])
+
+    def _schedule_quota_refresh(self, token: str) -> None:
+        """把刚入池的账号排进后台额度刷新队列（同一 token 去重）。"""
+        token = str(token or "").strip()
+        if not token:
+            return
+        # 只有批次真正在跑时才入队；单元测试直接调 _import_to_pool 时状态是
+        # stopped，不启动后台线程。
+        if self._state not in (
+            AutoLoopState.RUNNING,
+            AutoLoopState.PAUSED,
+            AutoLoopState.WAITING,
+        ):
+            return
+        with self._quota_refresh_lock:
+            if token in self._quota_refresh_pending or token in self._quota_refresh_done:
+                return
+            self._quota_refresh_pending.add(token)
+        self._ensure_quota_refresh_worker()
+        self._quota_refresh_queue.put(token)
+
+    def _ensure_quota_refresh_worker(self) -> None:
+        with self._quota_refresh_lock:
+            if self._quota_refresh_worker_started:
+                return
+            self._quota_refresh_worker_started = True
+        # 3 个后台 worker 并行刷新：30 个号入池后尽快把额度都刷出来，
+        # 又不至于 30 个请求一起打上游。
+        for index in range(3):
+            threading.Thread(
+                target=self._quota_refresh_worker_loop,
+                daemon=True,
+                name=f"auto-loop-quota-refresh-worker-{index}",
+            ).start()
+
+    def _quota_refresh_worker_loop(self) -> None:
+        while True:
+            token = self._quota_refresh_queue.get()
+            try:
+                result = self._refresh_single_account_quota(token) or {}
+                refreshed = int(result.get("refreshed") or 0)
+                errors = result.get("errors") or []
+                if refreshed:
+                    logger.info("[auto-loop] 已刷新入池账号额度: %s...", token[:12])
+                if errors:
+                    logger.warning(
+                        "[auto-loop] 入池账号额度刷新失败 %s...: %s",
+                        token[:12],
+                        errors[0].get("error") if isinstance(errors[0], dict) else errors[0],
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[auto-loop] 入池账号额度刷新异常 %s...: %s", token[:12], exc)
+            finally:
+                with self._quota_refresh_lock:
+                    self._quota_refresh_pending.discard(token)
+                    self._quota_refresh_done.add(token)
+                self._quota_refresh_queue.task_done()
+
     def _refresh_pool_quota_async(self) -> None:
-        """批量结束后统一刷新号池额度（后台线程）。"""
+        """批次结束时的兜底刷新（只补刷还没排队/没刷过的号）。"""
 
         def _run():
             try:
                 from services.account_service import account_service
 
                 with self._lock:
-                    tokens = list(self._imported_tokens)
+                    tokens = list(dict.fromkeys(self._imported_tokens))
+                with self._quota_refresh_lock:
+                    pending = set(self._quota_refresh_pending)
+                    done = set(self._quota_refresh_done)
+                tokens = [token for token in tokens if token not in pending and token not in done]
                 if not tokens:
                     return
                 result = account_service.refresh_accounts(tokens)
                 refreshed = int(result.get("refreshed") or 0)
                 errors = result.get("errors") or []
+                with self._quota_refresh_lock:
+                    self._quota_refresh_done.update(tokens)
                 if refreshed:
                     logger.info("[auto-loop] 已刷新 %s 个号的额度", refreshed)
                 if errors:
@@ -1781,8 +1858,9 @@ class AutoLoopController:
         走 chatgpt2api 原生的号池写入（和手动导入号池同一套），
         格式与注册机导出的 `access_token----proxy` 完全一致。
 
-        ⚠️ 这里**不刷新额度** —— 批量过程中逐个刷新会拖慢 worker，
-        而且额度刷新要走 OpenAI 网络请求。批量结束后由前端统一刷一次。
+        ⚠️ 入池本身不阻塞刷新额度，但入池成功后会立刻把账号丢进后台队列
+        异步刷额度（见 _schedule_quota_refresh）—— 用户不用等整批注册完
+        才能拿到新号额度。
 
         ⚠️ 邮箱必须用**注册成功后的真实邮箱**，不能用 worker 手里的那个：
            · 池化来源（outlook / icloud）：两者一致
@@ -1852,6 +1930,8 @@ class AutoLoopController:
             if imported or skipped:
                 with self._lock:
                     self._imported_tokens.append(access_token)
+                # 入池成功立刻排队异步刷新额度（不等整个批次结束）
+                self._schedule_quota_refresh(access_token)
                 if imported:
                     logger.info(
                         "[auto-loop] 已导入号池: %s（代理=%s）",

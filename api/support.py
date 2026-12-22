@@ -86,18 +86,26 @@ def start_limited_account_watcher(stop_event: Event) -> Thread:
         while not stop_event.is_set():
             try:
                 limited_tokens = account_service.list_limited_tokens()
-                normal_tokens = account_service.list_normal_tokens()
                 expiring_tokens = account_service.list_expiring_access_tokens()
                 keepalive_tokens = account_service.list_refresh_token_keepalive_tokens()
-                tokens = list(dict.fromkeys([*limited_tokens, *normal_tokens, *expiring_tokens]))
+                # 正常但额度还是 0 的号（入池时异步刷新失败 / 还没刷到）也要补刷；
+                # 已经是正常且有额度的号不再每个周期全量刷。
+                zero_quota_tokens = [
+                    token
+                    for item in account_service.list_accounts()
+                    if str(item.get("status") or "") == "正常"
+                    and int(item.get("quota") or 0) <= 0
+                    and (token := str(item.get("access_token") or "").strip())
+                ]
+                tokens = list(dict.fromkeys([*limited_tokens, *expiring_tokens, *zero_quota_tokens]))
                 expiring_token_set = set(expiring_tokens)
                 keepalive_tokens = [token for token in keepalive_tokens if token not in expiring_token_set]
                 if tokens:
                     print(
                         "[account-watcher] checking "
                         f"{len(limited_tokens)} limited accounts, "
-                        f"{len(normal_tokens)} normal accounts, "
-                        f"{len(expiring_tokens)} expiring access tokens"
+                        f"{len(expiring_tokens)} expiring access tokens, "
+                        f"{len(zero_quota_tokens)} zero-quota normal accounts"
                     )
                     account_service.refresh_accounts(tokens)
                 if keepalive_tokens:

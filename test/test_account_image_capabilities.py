@@ -134,7 +134,7 @@ class AccountCapabilityTests(unittest.TestCase):
                 service.add_account_items([{"access_token": "invalid-token", "status": "正常"}])
 
                 with patch(
-                    "services.openai_backend_api.OpenAIBackendAPI.get_user_info",
+                    "services.openai_backend_api.OpenAIBackendAPI.get_quota_info",
                     side_effect=InvalidAccessTokenError("token invalidated (/backend-api/me)"),
                 ):
                     result = service.refresh_accounts(["invalid-token"], defer_invalid_removal=False)
@@ -158,7 +158,7 @@ class AccountCapabilityTests(unittest.TestCase):
                 service.add_account_items([{"access_token": "invalid-token", "status": "正常"}])
 
                 with patch(
-                    "services.openai_backend_api.OpenAIBackendAPI.get_user_info",
+                    "services.openai_backend_api.OpenAIBackendAPI.get_quota_info",
                     side_effect=InvalidAccessTokenError("token invalidated (/backend-api/me)"),
                 ):
                     result = service.refresh_accounts(["invalid-token"])

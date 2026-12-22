@@ -1209,14 +1209,15 @@ class AccountService:
     ) -> str:
         """从候选池中获取一个可用的图片生图 token。
 
-        基于本地缓存做初筛，然后通过 fetch_remote_info 做远程验证（token 有效性、配额等）。
-        限制最大尝试次数防止 token rotation 导致无限循环。
+        选号**只在本地状态里选**（status / quota / 在途 / 冷却），不再每张图都
+        打上游接口做远程校验 —— 以前每张图都要调 fetch_remote_info 打三个上游
+        请求，既慢（尾延迟直接吃掉生图超时预算），又容易因其中一个失败而误换号。
+        额度由手动刷新 / 定时 watcher / 入池刷新更新。
 
         excluded_tokens：本次请求里已经试过/已经超时的号，优先避开。
         """
-        max_attempts = 20  # 防止无限循环
         attempted_tokens: set[str] = {str(t or "") for t in (excluded_tokens or set()) if t}
-        for _attempt in range(max_attempts):
+        for _attempt in range(20):  # 防止 token 变化导致无限循环
             access_token = self._acquire_next_candidate_token(
                 excluded_tokens=attempted_tokens,
                 plan_type=plan_type,
@@ -1224,23 +1225,15 @@ class AccountService:
                 plan_types=plan_types,
             )
             attempted_tokens.add(access_token)
-            try:
-                account = self.fetch_remote_info(access_token, "get_available_access_token")
-            except Exception:
-                self.release_image_slot(access_token)
-                continue
-            # fetch_remote_info 内部可能因 token rotation 导致 access_token 变化，
-            # 把新 token 也加入排除列表，防止重复尝试
-            resolved = str((account or {}).get("access_token") or "")
-            if resolved and resolved != access_token:
-                attempted_tokens.add(resolved)
+            account = self.get_account(access_token)
             if (
-                    self._is_image_account_available(account or {})
-                    and self._account_matches_plan_type(account or {}, plan_type)
-                    and self._account_matches_any_plan_type(account or {}, plan_types)
-                    and self._account_matches_source_type(account or {}, source_type)
+                    account
+                    and self._is_image_account_available(account)
+                    and self._account_matches_plan_type(account, plan_type)
+                    and self._account_matches_any_plan_type(account, plan_types)
+                    and self._account_matches_source_type(account, source_type)
             ):
-                return str((account or {}).get("access_token") or access_token)
+                return str(account.get("access_token") or access_token)
             self.release_image_slot(access_token)
         raise RuntimeError(
             f"no available {plan_type or source_type or ''} image quota (tried {len(attempted_tokens)} tokens)".replace("  ", " ").strip()
@@ -1658,6 +1651,60 @@ class AccountService:
         self._record_refresh_success(active_token)
         return self.update_account(active_token, result)
 
+    def fetch_quota_info(
+        self,
+        access_token: str,
+        event: str = "fetch_quota_info",
+        defer_invalid_removal: bool = True,
+    ) -> dict[str, Any] | None:
+        """刷新额度：只调 `/backend-api/conversation/init`（单请求）。
+
+        取代以前「/me + /conversation/init + /accounts/check 三个接口全部成功
+        才算刷新成功」的做法 —— 套餐类型/邮箱入池时已有，后续只以 init 返回的
+        quota / restore_at 为准。
+        """
+        if not access_token:
+            raise ValueError("access_token is required")
+
+        active_token = self.refresh_access_token(access_token, event=f"{event}:preflight") or access_token
+        try:
+            from services.openai_backend_api import InvalidAccessTokenError, OpenAIBackendAPI
+            backend = OpenAIBackendAPI(active_token)
+            try:
+                result = backend.get_quota_info()
+            finally:
+                backend.close()
+        except InvalidAccessTokenError as exc:
+            refreshed_token = self.refresh_access_token(active_token, force=True, event=f"{event}:invalid_access_token")
+            if refreshed_token and refreshed_token != active_token:
+                try:
+                    backend = OpenAIBackendAPI(refreshed_token)
+                    try:
+                        result = backend.get_quota_info()
+                    finally:
+                        backend.close()
+                except InvalidAccessTokenError as retry_exc:
+                    if self._record_invalid_token_seen(
+                        refreshed_token,
+                        event,
+                        str(retry_exc),
+                        defer_invalid_removal=defer_invalid_removal,
+                    ):
+                        self.remove_invalid_token(refreshed_token, event)
+                    raise
+                active_token = refreshed_token
+            else:
+                if self._record_invalid_token_seen(
+                    active_token,
+                    event,
+                    str(exc),
+                    defer_invalid_removal=defer_invalid_removal,
+                ):
+                    self.remove_invalid_token(active_token, event)
+                raise
+        self._record_refresh_success(active_token)
+        return self.update_account(active_token, result)
+
     # ---- 刷新进度追踪 ----
 
     def init_refresh_progress(self, progress_id: str, total: int) -> None:
@@ -1782,7 +1829,7 @@ class AccountService:
         executor = ThreadPoolExecutor(max_workers=max_workers)
         try:
             futures = {
-                executor.submit(self.fetch_remote_info, token, "refresh_accounts", defer_invalid_removal): token
+                executor.submit(self.fetch_quota_info, token, "refresh_accounts", defer_invalid_removal): token
                 for token in access_tokens
             }
             for future in as_completed(futures):

@@ -35,6 +35,9 @@ export function ConfigCard() {
   const setImageRetentionDays = useSettingsStore((state) => state.setImageRetentionDays);
   const setImagePollTimeoutSecs = useSettingsStore((state) => state.setImagePollTimeoutSecs);
   const setImageAccountConcurrency = useSettingsStore((state) => state.setImageAccountConcurrency);
+  const setSingleImagePromptEnabled = useSettingsStore((state) => state.setSingleImagePromptEnabled);
+  const setSingleImagePromptSuffix = useSettingsStore((state) => state.setSingleImagePromptSuffix);
+  const setSingleImageHardLimit = useSettingsStore((state) => state.setSingleImageHardLimit);
   const setDefaultImageModel = useSettingsStore((state) => state.setDefaultImageModel);
   const setImageSettleEnabled = useSettingsStore((state) => state.setImageSettleEnabled);
   const setImageRemoveConversationAfterResult = useSettingsStore((state) => state.setImageRemoveConversationAfterResult);
@@ -230,6 +233,37 @@ export function ConfigCard() {
               className="h-10 rounded-xl border-stone-200 bg-white"
             />
             <p className="text-xs text-stone-500">限制每个账号同时处理的图片请求数量，默认 3。</p>
+          </div>
+          <div className="space-y-3 rounded-xl border border-stone-200 bg-white px-4 py-4 md:col-span-2">
+            <div>
+              <p className="text-sm font-medium text-stone-800">单图请求（n=1）限制</p>
+              <p className="mt-1 text-xs leading-5 text-stone-500">
+                用户只请求 1 张图时，网页模型偶尔会一次生成多张对比图。这里可以追加提示词，并由后端截断多余结果。
+              </p>
+            </div>
+            <div className="flex flex-col gap-3 md:flex-row">
+              <label className="flex items-center gap-3 text-sm text-stone-700">
+                <Checkbox
+                  checked={Boolean(config?.single_image_prompt_enabled !== false)}
+                  onCheckedChange={(checked) => setSingleImagePromptEnabled(Boolean(checked))}
+                />
+                追加单图提示词
+              </label>
+              <label className="flex items-center gap-3 text-sm text-stone-700">
+                <Checkbox
+                  checked={Boolean(config?.single_image_hard_limit !== false)}
+                  onCheckedChange={(checked) => setSingleImageHardLimit(Boolean(checked))}
+                />
+                后端硬截断只保留 1 张
+              </label>
+            </div>
+            <Textarea
+              value={String(config?.single_image_prompt_suffix ?? "")}
+              onChange={(event) => setSingleImagePromptSuffix(event.target.value)}
+              placeholder="【生图数量】只生成1张图，不需要生成多张或对比图片，也不需要问我要不要参考图等，根据提示词生成1张图片即可。"
+              className="min-h-[84px] rounded-xl border-stone-200 bg-white"
+              disabled={config?.single_image_prompt_enabled === false}
+            />
           </div>
           <div className="space-y-4 rounded-xl border border-stone-200 bg-white px-4 py-4 md:col-span-2">
             <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import re
 import threading
 import time
@@ -441,6 +442,30 @@ def effective_image_quality(quality: object, model: object = None) -> str:
     return normalize_web_image_quality(quality)
 
 
+def build_image_generation_settings(size: str | None) -> dict[str, Any]:
+    """构造网页生图消息 metadata 里的 image_generation_settings。
+
+    网页端原生支持 aspect_ratio / image_count，比只在提示词里写「1 张」
+    更直接。我们每次调用只生成一张（n>1 也是并发多次单张调用），所以
+    image_count 固定为 1。
+    """
+    settings: dict[str, Any] = {"image_count": 1}
+    text = str(size or "").strip().lower().replace(" ", "")
+    width = height = 0
+    if "x" in text:
+        left, _, right = text.partition("x")
+        try:
+            width, height = int(left), int(right)
+        except ValueError:
+            width = height = 0
+    if width > 0 and height > 0:
+        ratio = width / height
+        options = (("1:1", 1.0), ("4:3", 4.0 / 3), ("3:4", 3.0 / 4), ("16:9", 16.0 / 9), ("9:16", 9.0 / 16))
+        best_label = min(options, key=lambda item: abs(math.log(ratio / item[1])))[0]
+        settings["aspect_ratio"] = best_label
+    return settings
+
+
 def build_image_prompt(
     prompt: str,
     size: str | None,
@@ -448,6 +473,7 @@ def build_image_prompt(
     output_format: str = "png",
     frame_count: int | None = None,
     frame_duration_ms: int | None = None,
+    n: int = 1,
 ) -> str:
     hints = []
     # 网页生图没有 output_format 这类工具参数，只能靠提示词要求动图。
@@ -466,6 +492,12 @@ def build_image_prompt(
         quality_hint = _IMAGE_QUALITY_PROMPTS["auto"]
     if quality_hint:
         hints.append(quality_hint)
+    # n=1 时追加固定提示词，尽量阻止模型自行生成对比图/多张图。
+    # 仍然可能不听话，所以后端另有 single_image_hard_limit 硬截断兜底。
+    if int(n or 1) <= 1 and config.single_image_prompt_enabled:
+        suffix = config.single_image_prompt_suffix.strip()
+        if suffix and suffix not in str(prompt or ""):
+            hints.append(suffix)
     return f"{prompt.strip()}\n\n{''.join(hints)}" if hints else prompt
 
 
@@ -1196,13 +1228,14 @@ def conversation_events(
     output_format: str = "png",
     frame_count: int | None = None,
     frame_duration_ms: int | None = None,
+    n: int = 1,
 ) -> Iterator[dict[str, Any]]:
     normalized = normalize_messages(messages or ([{"role": "user", "content": prompt}] if prompt else []))
     image_model = is_supported_image_model(model)
     history_text = "" if image_model else assistant_history_text(normalized)
     history_messages = [] if image_model else assistant_history_messages(normalized)
     final_prompt = (
-        prompt_with_global_system(build_image_prompt(prompt, size, quality, output_format, frame_count, frame_duration_ms))
+        prompt_with_global_system(build_image_prompt(prompt, size, quality, output_format, frame_count, frame_duration_ms, n=n))
         if image_model
         else prompt
     )
@@ -1213,6 +1246,7 @@ def conversation_events(
         images=images if image_model else None,
         system_hints=["picture_v2"] if image_model else None,
         thinking_effort=thinking_effort if not image_model else "",
+        image_generation_settings=build_image_generation_settings(size) if image_model else None,
     )
     yield from iter_conversation_payloads(
         payloads, history_text, history_messages, stop_on_finish=not image_model
@@ -1386,6 +1420,7 @@ def stream_image_outputs(
             output_format=request.output_format,
             frame_count=request.frame_count,
             frame_duration_ms=request.frame_duration_ms,
+            n=request.n,
     ):
         last = event
         if event.get("type") == "conversation.delta":
@@ -1809,8 +1844,13 @@ def stream_codex_image_outputs(
         index: int = 1,
         total: int = 1,
 ) -> Iterator[ImageOutput]:
+    prompt = str(request.prompt or "")
+    if request.n <= 1 and config.single_image_prompt_enabled:
+        suffix = config.single_image_prompt_suffix.strip()
+        if suffix and suffix not in prompt:
+            prompt = f"{prompt.strip()}\n\n{suffix}"
     images = _codex_response_images(list(backend.iter_codex_image_response_events(
-        prompt=request.prompt,
+        prompt=prompt,
         images=request.images or [],
         size=request.size,
         quality=request.quality,
@@ -1943,6 +1983,20 @@ def _generate_single_image(
                 emitted_for_token = True
                 returned_message = output.kind == "message"
                 returned_result = returned_result or output.kind == "result"
+                if (
+                        output.kind == "result"
+                        and request.n <= 1
+                        and config.single_image_hard_limit
+                        and isinstance(output.data, list)
+                        and len(output.data) > 1
+                ):
+                    logger.info({
+                        "event": "image_single_output_truncated",
+                        "account_email": account_email,
+                        "index": index,
+                        "returned": len(output.data),
+                    })
+                    output.data = output.data[:1]
                 outputs.append(output)
             if returned_message:
                 account_service.mark_image_result(token, False)

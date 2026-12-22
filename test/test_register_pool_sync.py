@@ -367,6 +367,8 @@ class BatchWorkerIntegrationTests(unittest.TestCase):
             register_batch.registrar,
             "start_registration",
             side_effect=_fake_start_registration,
+        ), mock.patch.object(
+            controller, "_schedule_quota_refresh", return_value=None,
         ):
             controller._worker_loop_inner(0, "batch-int-1")
 

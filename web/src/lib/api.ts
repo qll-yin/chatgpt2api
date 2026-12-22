@@ -202,6 +202,9 @@ export type SettingsConfig = {
   image_models_source?: "upstream" | "fallback" | string;
   image_models_updated_at?: string;
   image_parallel_generation?: boolean;
+  single_image_prompt_enabled?: boolean;
+  single_image_prompt_suffix?: string;
+  single_image_hard_limit?: boolean;
   image_settle_enabled?: boolean;
   image_check_before_hit_enabled?: boolean;
   image_remove_conversation_after_result?: boolean;

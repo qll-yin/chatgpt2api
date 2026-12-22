@@ -61,6 +61,19 @@ class ChatRequirements:
 DEFAULT_CLIENT_VERSION = "prod-a194cd50d4416d3c0b47c740f206b12ce60f5887"
 DEFAULT_CLIENT_BUILD_NUMBER = "6708908"
 DEFAULT_POW_SCRIPT = "https://chatgpt.com/backend-api/sentinel/sdk.js"
+# 首页 bootstrap（解析 sdk.js 引用 / data-build）的结果全局缓存：
+# 每张生图都重新 GET 一次首页既慢又多一个失败点，而脚本引用一天都变不了几次。
+BOOTSTRAP_CACHE_TTL_SECS = 6 * 3600
+_BOOTSTRAP_CACHE_LOCK = threading.Lock()
+_BOOTSTRAP_CACHE: Dict[str, Any] = {"at": 0.0, "sources": [], "build": ""}
+
+
+def reset_bootstrap_cache() -> None:
+    """清空首页 bootstrap 缓存（配置变更 / 测试隔离用）。"""
+    with _BOOTSTRAP_CACHE_LOCK:
+        _BOOTSTRAP_CACHE["at"] = 0.0
+        _BOOTSTRAP_CACHE["sources"] = []
+        _BOOTSTRAP_CACHE["build"] = ""
 CODEX_IMAGE_MODEL = "codex-gpt-image-2"
 CODEX_RESPONSES_MODEL = "gpt-5.5"
 TEXT_STREAM_TIMEOUT_SECS = 300.0
@@ -176,6 +189,8 @@ class OpenAIBackendAPI:
         self.session_id = self.fp["oai-session-id"]
         self.pow_script_sources: list[str] = []
         self.pow_data_build = ""
+        # 真实实例启用全局首页缓存；测试用 __new__ 构造的对象默认不读缓存。
+        self._bootstrap_cache_enabled = True
         self.progress_callback: Callable[[str], None] | None = None
         self.session = requests.Session(**proxy_settings.build_session_kwargs(
             account=self.account,
@@ -495,6 +510,36 @@ class OpenAIBackendAPI:
             "email": result.get("email"),
             "user_id": result.get("user_id"),
             "type": result.get("type"),
+            "quota": result.get("quota"),
+            "default_model_slug": result.get("default_model_slug"),
+            "restore_at": result.get("restore_at"),
+            "status": result.get("status"),
+        })
+        return result
+
+    def get_quota_info(self) -> Dict[str, Any]:
+        """只刷新额度/恢复时间：仅调用 /backend-api/conversation/init。
+
+        以前刷新走 get_user_info()，会并发请求 /me、/conversation/init、
+        /accounts/check 三个接口，任意一个失败整个刷新就失败。套餐类型/邮箱
+        这些字段账号入池时已经有了，后续刷新只关心额度，所以只保留 init 一个请求。
+        """
+        if not self.access_token:
+            raise RuntimeError("access_token is required")
+        init_payload = self._get_conversation_init()
+        limits_progress = init_payload.get("limits_progress")
+        limits_progress = limits_progress if isinstance(limits_progress, list) else []
+        quota, restore_at = self._extract_quota_and_restore_at(limits_progress)
+        result = {
+            "quota": quota,
+            "limits_progress": limits_progress,
+            "default_model_slug": init_payload.get("default_model_slug"),
+            "restore_at": restore_at,
+            "status": "限流" if quota == 0 else "正常",
+        }
+        logger.debug({
+            "event": "backend_quota_info_result",
+            "email": self.account.get("email"),
             "quota": result.get("quota"),
             "default_model_slug": result.get("default_model_slug"),
             "restore_at": result.get("restore_at"),
@@ -1118,7 +1163,8 @@ class OpenAIBackendAPI:
         }
 
     def _start_image_generation(self, prompt: str, requirements: ChatRequirements, conduit_token: str, model: str,
-                                references: Optional[list[Dict[str, Any]]] = None) -> requests.Response:
+                                references: Optional[list[Dict[str, Any]]] = None,
+                                image_generation_settings: Optional[Dict[str, Any]] = None) -> requests.Response:
         """启动图片生成或编辑的 SSE 请求。"""
         references = references or []
         parts = [{
@@ -1138,6 +1184,8 @@ class OpenAIBackendAPI:
             "system_hints": ["picture_v2"],
             "serialization_metadata": {"custom_symbol_offsets": []},
         }
+        if image_generation_settings:
+            metadata["image_generation_settings"] = dict(image_generation_settings)
         if references:
             metadata["attachments"] = [{
                 "id": item["file_id"],
@@ -2737,10 +2785,13 @@ class OpenAIBackendAPI:
             images: Optional[list[str]] = None,
             system_hints: Optional[list[str]] = None,
             thinking_effort: str = "",
+            image_generation_settings: Optional[Dict[str, Any]] = None,
     ) -> Iterator[str]:
         system_hints = system_hints or []
         if "picture_v2" in system_hints:
-            yield from self._stream_picture_conversation(prompt, model, images or [])
+            yield from self._stream_picture_conversation(
+                prompt, model, images or [], image_generation_settings
+            )
             return
 
         with self._request_deadline_scope(TEXT_STREAM_TIMEOUT_SECS):
@@ -2779,6 +2830,7 @@ class OpenAIBackendAPI:
             prompt: str,
             model: str,
             images: list[str],
+            image_generation_settings: Optional[Dict[str, Any]] = None,
     ) -> Iterator[str]:
         if not self.access_token:
             raise RuntimeError("access_token is required for image endpoints")
@@ -2790,8 +2842,16 @@ class OpenAIBackendAPI:
         requirements = self._get_chat_requirements()
         self._report_progress("preparing_conversation")
         conduit_token = self._prepare_image_conversation(prompt, requirements, model)
+        # ⚠️ 超时预算从「生图阶段」开始算：取号、上传、bootstrap、Sentinel、prepare
+        #    不占用 image_poll_timeout_secs。以前 deadline 在 _generate_single_image
+        #    一开始就设好，准备步骤会吃掉 95 秒预算的一大截，导致正常生图经常
+        #    在 60~70 秒时被误判超时。
+        if getattr(self, "image_timeout_secs", None) is not None:
+            self.image_request_deadline = time.monotonic() + self._image_timeout_budget_secs()
         self._report_progress("starting_generation")
-        response = self._start_image_generation(prompt, requirements, conduit_token, model, references)
+        response = self._start_image_generation(
+            prompt, requirements, conduit_token, model, references, image_generation_settings
+        )
         self._report_progress("generating")
         yield from self._iter_sse_payloads_capped(response, self._image_stream_hard_cap_secs())
 
@@ -2846,16 +2906,44 @@ class OpenAIBackendAPI:
                     pass
 
     def _bootstrap(self) -> None:
-        """预热首页，并提取 PoW 相关脚本引用。"""
-        response = self.session.get(
-            self.base_url + "/",
-            headers=self._bootstrap_headers(),
-            timeout=self._deadline_timeout_secs(30),
-        )
-        ensure_ok(response, "bootstrap")
-        self.pow_script_sources, self.pow_data_build = parse_pow_resources(response.text)
-        if not self.pow_script_sources:
-            self.pow_script_sources = [DEFAULT_POW_SCRIPT]
+        """预热首页，并提取 PoW 相关脚本引用。
+
+        解析结果（sdk.js 引用 / data-build）全局缓存 6 小时：以前每张生图都
+        重新 GET 一次首页，既慢又多一个失败点。缓存过期后重新拉取；拉取失败
+        时如果手里还有旧缓存就继续用旧的，不让一次首页抖动把生图打断。
+        """
+        use_cache = bool(getattr(self, "_bootstrap_cache_enabled", False))
+        if use_cache:
+            with _BOOTSTRAP_CACHE_LOCK:
+                cached_sources = list(_BOOTSTRAP_CACHE.get("sources") or [])
+                cached_build = str(_BOOTSTRAP_CACHE.get("build") or "")
+                cached_at = float(_BOOTSTRAP_CACHE.get("at") or 0.0)
+            if cached_sources and time.time() - cached_at < BOOTSTRAP_CACHE_TTL_SECS:
+                self.pow_script_sources = cached_sources
+                self.pow_data_build = cached_build
+                return
+        try:
+            response = self.session.get(
+                self.base_url + "/",
+                headers=self._bootstrap_headers(),
+                timeout=self._deadline_timeout_secs(30),
+            )
+            ensure_ok(response, "bootstrap")
+            sources, data_build = parse_pow_resources(response.text)
+            if not sources:
+                sources = [DEFAULT_POW_SCRIPT]
+        except Exception:
+            if use_cache and cached_sources:
+                self.pow_script_sources = cached_sources
+                self.pow_data_build = cached_build
+                return
+            raise
+        self.pow_script_sources, self.pow_data_build = sources, data_build
+        if use_cache:
+            with _BOOTSTRAP_CACHE_LOCK:
+                _BOOTSTRAP_CACHE["at"] = time.time()
+                _BOOTSTRAP_CACHE["sources"] = list(sources)
+                _BOOTSTRAP_CACHE["build"] = data_build
 
     def _get_chat_requirements(self) -> ChatRequirements:
         """获取当前模式对话所需的 sentinel token（prepare + finalize 两步流程）。"""

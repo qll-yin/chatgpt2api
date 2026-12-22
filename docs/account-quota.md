@@ -16,15 +16,18 @@
 账号页点「刷新」
   → POST /api/accounts/refresh            （传 access_tokens，返回 progress_id）
   → 服务端线程池（最多 10 并发）
-  → 每个账号一次 fetch_remote_info
+  → 每个账号一次 fetch_quota_info
       ├─ 先检查 access_token 是否临近过期（剩余有效期不足 24 小时就提前换新）
-      └─ 并发发出 3 个上游请求：
-           GET  /backend-api/me                  邮箱、user_id
+      └─ 只发 1 个上游请求：
            POST /backend-api/conversation/init   额度、默认模型   ← 额度来源
-           GET  /backend-api/accounts/check/...  套餐 plan_type
   → 从 limits_progress 提取 remaining / reset_after
   → update_account 写入 quota、restore_at、status
 ```
+
+> 旧实现会并发请求 `/me`、`/conversation/init`、`/accounts/check` 三个接口，
+> 任意一个失败整个刷新就失败（经常出现「额度刷不出来」）。
+> 现在刷新只认 `conversation/init`，套餐类型/邮箱入池时已有，不再参与额度刷新；
+> 手动刷新失败时页面会直接提示失败原因。
 
 如果任一请求返回 401，会强制用 `refresh_token` 换一次 token 再试；仍然 401 才把这个号移出号池
 （`InvalidAccessTokenError`）。所以偶尔看到某个号突然消失，通常不是额度问题，而是 token 真失效了。
@@ -35,8 +38,8 @@
 | --- | --- |
 | 接口入口 | `api/accounts.py` → `POST /api/accounts/refresh` |
 | 并发调度 | `services/account_service.py` → `refresh_accounts()` |
-| 单号刷新 | `services/account_service.py` → `fetch_remote_info()` |
-| 上游请求 | `services/openai_backend_api.py` → `get_user_info()` |
+| 单号刷新 | `services/account_service.py` → `fetch_quota_info()` |
+| 上游请求 | `services/openai_backend_api.py` → `get_quota_info()` |
 | 额度提取 | `services/openai_backend_api.py` → `_extract_quota_and_restore_at()` |
 
 ## 额度提取与状态联动
@@ -51,18 +54,22 @@ for item in limits_progress:
 - `restore_at = reset_after`（额度恢复时间）
 - **`quota == 0` → 状态自动变「限流」，`quota > 0` → 「正常」**
 
-套餐类型（`free` / `plus` / `team` / `pro`）来自 `/accounts/check`，与额度分开取。
-`codex-gpt-image-2` 走的是另一条链路，同一账号通常有独立的 Codex 生图额度，
-所以网页额度为 0 不代表 Codex 额度也为 0。
+套餐类型（`free` / `plus` / `team` / `pro`）不再由额度刷新更新，入池时默认按 `free` 记录；
+需要完整账号信息时仍有 `fetch_remote_info` / `get_user_info`（/me + /conversation/init + /accounts/check），
+但不走额度刷新链路。`codex-gpt-image-2` 走的是另一条链路，同一账号通常有独立的
+Codex 生图额度，所以网页额度为 0 不代表 Codex 额度也为 0。
 
 ## 为什么本地数字和网页上看到的对不上
 
-本地 `quota` 是**快照**，只有两个时机变化：
+本地 `quota` 是**快照**，变化时机：
 
 | 时机 | 变化 |
 | --- | --- |
-| 点「刷新」/ 定时刷新 | 用上游最新值覆盖 |
+| 手动刷新 / 注册入池异步刷新 / 定时 watcher（限流号 + 零额度正常号） | 用上游最新值覆盖 |
 | 本系统成功生图一张 | `quota - 1`；减到 0 时状态变「限流」 |
+
+生图选号**只看本地状态**（`status / quota / 在途 / 冷却`），不会每张图都去远程校验额度；
+额度由上面的刷新时机校准，所以外部用号后本地数字可能滞后，点一次刷新即可。
 
 因此以下情况会造成偏差，**点一次刷新即可校准**：
 
@@ -72,6 +79,7 @@ for item in limits_progress:
 
 反过来也成立：本系统把 `quota` 扣到 0 后不会再试这个号，但上游可能过一会儿就恢复了 ——
 所以「限流」状态的账号会被定时任务重新刷新，恢复后自动回到「正常」。
+正常且有额度的账号不再每 5 分钟全量刷新，避免无意义的上游请求。
 
 ## 自己查当前额度
 
