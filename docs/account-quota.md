@@ -31,6 +31,7 @@
 
 如果任一请求返回 401，会强制用 `refresh_token` 换一次 token 再试；仍然 401 才把这个号移出号池
 （`InvalidAccessTokenError`）。所以偶尔看到某个号突然消失，通常不是额度问题，而是 token 真失效了。
+生图请求遇到 401（含 `token invalidated` 文案）时同样会强制刷新 token 后重试一次，不会直接判失败。
 
 对应代码位置：
 

@@ -199,7 +199,8 @@ environment:
 - 图片懒加载与滚动位置记忆，优化大量图片场景性能
 - **选号按「剩余额度 > 在途请求」分配**：额度只剩 1 的号不会被两个请求同时占用（以前第 2 个请求必然被上游拒成「额度不足」）。没有这样的账号时请求先排队，由 `image_quota_wait_secs`（默认 15 秒，0 = 不排队）决定最多等多久，超时才返回 `429 insufficient_quota`。**选号只用本地状态，不再每张图都远程校验额度**（省掉 2 个上游请求和尾延迟）
 - **生图超时预算更合理**：`image_poll_timeout_secs` 只从「生图阶段」（bootstrap / Sentinel / prepare 之后）开始计时，取号排队与准备步骤不再挤占等待预算；首页 bootstrap 解析结果全局缓存 6 小时
-- **单图请求（n=1）限制**：系统设置 → 基础设置可配置是否追加「只生成 1 张图」提示词、提示词文本、以及后端是否硬截断只保留 1 张；同时向上游消息 metadata 发送 `image_generation_settings: {image_count: 1, aspect_ratio}`，三层兜底避免一次出多张
+- **单图请求（n=1）限制**：系统设置 → 基础设置可配置是否追加「只生成 1 张图」提示词、提示词文本、以及后端是否硬截断只保留 1 张；同时向上游消息 metadata 发送 `image_generation_settings: {image_count: 1, aspect_ratio}`，三层兜底避免一次出多张。硬截断发生在**下载/落盘之前**，多余图片不会被下载或存成孤儿文件
+- **生图请求 401 自动刷新 token 重试**：上游返回 401（含 `token invalidated` 文案）时会强制用 `refresh_token` 换一次 token 再重试，不会直接失败
 - **生图超时的对外提示**：状态码仍为 `502`，message 统一为 `Image generation timed out, please try again`，不再把「已等待多少秒」「去改哪个配置」这类内部细节返回给用户（仍写服务端日志）
 
 ### 图片存储：Cloudflare R2 / S3 兼容
