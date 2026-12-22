@@ -119,6 +119,7 @@ def is_token_invalid_error(message: str) -> bool:
     text = str(message or "").lower()
     return (
         "token_invalidated" in text
+        or "token invalidated" in text
         or "token_revoked" in text
         or "authentication token has been invalidated" in text
         or "invalidated oauth token" in text
@@ -1403,6 +1404,19 @@ def _remove_image_conversation_later(backend: OpenAIBackendAPI, conversation_id:
     threading.Thread(target=_run, name=f"remove-image-conversation-{conversation_id}", daemon=True).start()
 
 
+def _limit_image_urls_for_request(image_urls: Any, request: ConversationRequest) -> list[str]:
+    """n=1 硬截断开启时，在下载/落盘前就只保留第一张图。"""
+    urls = list(image_urls or [])
+    if int(request.n or 1) <= 1 and config.single_image_hard_limit and len(urls) > 1:
+        logger.info({
+            "event": "image_single_urls_truncated",
+            "returned": len(urls),
+            "model": request.model,
+        })
+        return urls[:1]
+    return urls
+
+
 def stream_image_outputs(
         backend: OpenAIBackendAPI,
         request: ConversationRequest,
@@ -1571,7 +1585,7 @@ def stream_image_outputs(
             request.progress_callback("receiving_image")
         image_items = [
             {"b64_json": base64.b64encode(image_data).decode("ascii")}
-            for image_data in backend.download_image_bytes(image_urls)
+            for image_data in backend.download_image_bytes(_limit_image_urls_for_request(image_urls, request))
         ]
         data = format_image_result(
             image_items,
@@ -1672,7 +1686,7 @@ def stream_image_outputs(
                         request.progress_callback("receiving_image")
                     image_items = [
                         {"b64_json": base64.b64encode(image_data).decode("ascii")}
-                        for image_data in backend.download_image_bytes(image_urls)
+                        for image_data in backend.download_image_bytes(_limit_image_urls_for_request(image_urls, request))
                     ]
                     data = format_image_result(
                         image_items,
@@ -1788,7 +1802,7 @@ def stream_image_outputs(
                     request.progress_callback("receiving_image")
                 image_items = [
                     {"b64_json": base64.b64encode(image_data).decode("ascii")}
-                    for image_data in backend.download_image_bytes(image_urls)
+                    for image_data in backend.download_image_bytes(_limit_image_urls_for_request(image_urls, request))
                 ]
                 data = format_image_result(
                     image_items,
@@ -1860,6 +1874,13 @@ def stream_codex_image_outputs(
     )))
     if not images:
         raise ImageGenerationError("No image result found in response")
+    if request.n <= 1 and config.single_image_hard_limit and len(images) > 1:
+        logger.info({
+            "event": "image_single_urls_truncated",
+            "returned": len(images),
+            "model": request.model,
+        })
+        images = images[:1]
     data = format_image_result(
         [{"b64_json": item, "revised_prompt": request.prompt} for item in images],
         request.prompt,
@@ -2129,7 +2150,10 @@ def _generate_single_image(
                     })
                     _sleep_until_deadline(request_deadline, wait_secs)
                     continue
-            if not emitted_for_token and is_token_invalid_error(last_error):
+            if not emitted_for_token and (
+                    is_token_invalid_error(last_error)
+                    or (isinstance(exc, UpstreamHTTPError) and exc.status_code == 401)
+            ):
                 refreshed_token = account_service.refresh_access_token(token, force=True, event="image_stream")
                 if refreshed_token and refreshed_token != token:
                     token = refreshed_token

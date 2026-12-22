@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.11.14 - 2026-12-22
+
++ [修复] **生图 401 的 token 失效识别**：后端 401 文案是 `token invalidated (...)`（带空格），以前的 `is_token_invalid_error` 只匹配 `token_invalidated`（下划线），导致选号改为本地校验后，token 过期返回 401 时不会触发刷新 token 重试，而是直接失败。现在兼容空格写法，并额外识别 `UpstreamHTTPError(status=401)`。
++ [修复] **n=1 硬截断提前到下载/落盘前**：网页生图在解析出多个图片 URL 时只下载第一张；Codex 生图同样在保存前截断 —— 不再先下载/落盘多张再把多余图片丢掉。
+
 ## 1.11.13 - 2026-12-22
 
 + [优化] **额度刷新收敛为 `conversation/init` 单接口**：不再并发请求 `/me`、`/conversation/init`、`/accounts/check` 三个接口，避免其中任意一个失败导致「额度刷不出来」；手动刷新失败时账号页直接提示原因（批量刷新结果里已有错误提示）。

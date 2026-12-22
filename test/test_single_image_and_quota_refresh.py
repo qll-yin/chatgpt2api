@@ -34,8 +34,10 @@ from services.protocol.conversation import (
     ConversationRequest,
     ImageOutput,
     _generate_single_image,
+    _limit_image_urls_for_request,
     build_image_generation_settings,
     build_image_prompt,
+    is_token_invalid_error,
 )
 from services.storage.json_storage import JSONStorageBackend
 from services.storage import register_store as store
@@ -228,6 +230,19 @@ class SingleImageLimitTests(unittest.TestCase):
             )
 
         self.assertEqual(len(outputs[0].data), 2)
+
+    def test_n1_hard_limit_truncates_urls_before_download(self):
+        request = ConversationRequest(prompt="draw", model="gpt-image-2", n=1)
+        with _ConfigPatch(single_image_hard_limit=True):
+            self.assertEqual(_limit_image_urls_for_request(["u1", "u2", "u3"], request), ["u1"])
+        with _ConfigPatch(single_image_hard_limit=False):
+            self.assertEqual(_limit_image_urls_for_request(["u1", "u2"], request), ["u1", "u2"])
+
+    def test_token_invalidated_error_string_is_recognized(self):
+        # OpenAI backend 的 401 文案是带空格的 "token invalidated (...)"
+        self.assertTrue(is_token_invalid_error("token invalidated (/backend-api/conversation)"))
+        self.assertTrue(is_token_invalid_error("token_invalidated"))
+        self.assertFalse(is_token_invalid_error("HTTP 500"))
 
 
 class ImageBudgetAndBootstrapTests(unittest.TestCase):
