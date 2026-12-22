@@ -53,6 +53,17 @@ class AccountService:
     _REFRESH_TOKEN_KEEPALIVE_SECONDS = 3 * 24 * 60 * 60
     _REFRESH_TOKEN_KEEPALIVE_ERROR_BACKOFF_SECONDS = 6 * 60 * 60
     _REFRESH_TOKEN_KEEPALIVE_BATCH_SIZE = 3
+    # 生图账号级冷却阶梯（秒）。参考上游 Go v2.2.1 的运行时冷却：
+    # 不靠会失真的本地 quota 选号，而是失败后把账号摘出候选池一段时间。
+    #   配额/套餐用尽：15m → 30m → 60m → 120m
+    #   频率限制 / 429：3m → 6m → 15m → 30m
+    #   轮询连续超时：5m → 10m → 20m（连续 3 次才触发短冷却）
+    _IMAGE_COOLDOWN_LADDERS: dict[str, tuple[float, ...]] = {
+        "quota": (15 * 60, 30 * 60, 60 * 60, 120 * 60),
+        "rate_limit": (3 * 60, 6 * 60, 15 * 60, 30 * 60),
+        "timeout": (5 * 60, 10 * 60, 20 * 60),
+    }
+    _IMAGE_TIMEOUT_COOLDOWN_THRESHOLD = 3
     _TOKEN_REFRESH_ERROR_BACKOFF_SECONDS = 5 * 60
     _OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
     _OAUTH_CLIENT_ID = "app_2SKx67EdpoN0G6j64rFvigXD"
@@ -85,6 +96,10 @@ class AccountService:
         self._accounts = self._load_accounts()
         self._image_inflight: dict[str, int] = {}
         self._image_cooldown_until: dict[str, float] = {}
+        # 账号级冷却升级：连续触发次数 / 连续轮询超时次数；成功后清零
+        self._image_cooldown_streak: dict[str, int] = {}
+        self._image_timeout_streak: dict[str, int] = {}
+        self._quota_calibration_inflight: set[str] = set()
         self._token_aliases: dict[str, str] = {}
         # ── 候选索引 ──
         # 每次生图请求都要从「状态正常 + 额度 > 在途 + 不在冷却 + 符合 plan 过滤」
@@ -523,6 +538,16 @@ class AccountService:
                     self._image_cooldown_until[new_token] = max(
                         old_cooldown,
                         float(self._image_cooldown_until.get(new_token, 0.0)),
+                    )
+                old_streak = int(self._image_cooldown_streak.pop(old_token, 0))
+                if old_streak:
+                    self._image_cooldown_streak[new_token] = max(
+                        old_streak, int(self._image_cooldown_streak.get(new_token, 0))
+                    )
+                old_timeout_streak = int(self._image_timeout_streak.pop(old_token, 0))
+                if old_timeout_streak:
+                    self._image_timeout_streak[new_token] = max(
+                        old_timeout_streak, int(self._image_timeout_streak.get(new_token, 0))
                     )
             self._accounts[new_token] = account
             self._save_accounts()
@@ -1106,7 +1131,8 @@ class AccountService:
         return min(max(1, int(max_concurrency)), max(0, quota_value))
 
     def _image_token_has_slot(self, token: str, max_concurrency: int, now: float) -> bool:
-        if float(self._image_cooldown_until.get(token, 0.0)) > now:
+        cooldown_until = float(self._image_cooldown_until.get(token, 0.0))
+        if cooldown_until > now:
             return False
         account = self._accounts.get(token)
         if account is None:
@@ -1114,6 +1140,10 @@ class AccountService:
         capacity = self._image_slot_capacity(account.get("quota"), max_concurrency)
         if capacity <= 0:
             return False
+        # 冷却到期后的「探活」：cooldown_until 仍保留着过去时间戳（成功才会清掉），
+        # 这期间只允许单并发尝试，避免整池同时放量再次撞限流。
+        if cooldown_until > 0.0:
+            capacity = min(capacity, 1)
         return int(self._image_inflight.get(token, 0)) < capacity
 
     def _list_available_candidate_tokens(
@@ -1444,6 +1474,9 @@ class AccountService:
             for token in target_set:
                 self._image_inflight.pop(token, None)
                 self._image_cooldown_until.pop(token, None)
+                self._image_cooldown_streak.pop(token, None)
+                self._image_timeout_streak.pop(token, None)
+                self._quota_calibration_inflight.discard(token)
             self._token_aliases = {
                 old: new
                 for old, new in self._token_aliases.items()
@@ -1554,11 +1587,15 @@ class AccountService:
         access_token: str,
         success: bool,
         cooldown_secs: float = 0.0,
+        count_fail: bool = True,
+        attempt_started: float | None = None,
+        kind: str = "",
+        reason: str = "",
     ) -> dict | None:
         if not access_token:
             return None
         self.release_image_slot(access_token)
-        if cooldown_secs > 0:
+        if cooldown_secs > 0 and not kind:
             with self._image_slot_condition:
                 access_token = self._resolve_access_token_locked(access_token)
                 self._image_cooldown_until[access_token] = max(
@@ -1581,8 +1618,31 @@ class AccountService:
                     next_item["restore_at"] = next_item.get("restore_at") or None
                 elif next_item.get("status") == "限流":
                     next_item["status"] = "正常"
-            else:
+                # 成功：
+                #   · 普通请求（当前无冷却）→ 清零连续失败/冷却档位；
+                #   · 冷却到期后的单并发探活成功 → 抛掉旧冷却，恢复正常并发；
+                #   · 若并发兄弟请求刚写入新的冷却（cooldown_until > attempt_started），
+                #     不要误清掉它的冷却。
+                current_cooldown = float(self._image_cooldown_until.get(access_token, 0.0))
+                if (
+                    attempt_started is None
+                    or current_cooldown == 0.0
+                    or current_cooldown <= float(attempt_started)
+                ):
+                    self._image_cooldown_until.pop(access_token, None)
+                    self._image_cooldown_streak.pop(access_token, None)
+                    self._image_timeout_streak.pop(access_token, None)
+            elif count_fail:
                 next_item["fail"] = int(next_item.get("fail") or 0) + 1
+            if kind and not success:
+                # 额度/限流类失败：在持锁状态下记入账号冷却阶梯
+                self._apply_image_cooldown_locked(
+                    access_token,
+                    kind=kind,
+                    cooldown_secs=float(cooldown_secs or 0.0),
+                    reason=reason,
+                    attempt_started=attempt_started,
+                )
             account = self._normalize_account(next_item)
             if account is None:
                 return None
@@ -1602,6 +1662,135 @@ class AccountService:
             self._image_slot_condition.notify_all()
             return dict(account)
         return None
+
+    def _apply_image_cooldown_locked(
+        self,
+        access_token: str,
+        *,
+        kind: str,
+        cooldown_secs: float = 0.0,
+        reason: str = "",
+        attempt_started: float | None = None,
+    ) -> float:
+        """记录账号级冷却（调用方必须已持有 self._lock / _image_slot_condition）。
+
+        阶梯冷却 + 防并发误升档：
+        - 若当前没有冷却，或当前冷却时间 <= 本次尝试开始时间（说明这次是冷却
+          到期后的新尝试），streak += 1；
+        - 若同批并发兄弟刚写过冷却（当前冷却时间 > 本次尝试开始时间），不升档，
+          只取更长的截止时间。
+        返回本次生效的冷却秒数（用于日志）。
+        """
+        now = time.monotonic()
+        current_until = float(self._image_cooldown_until.get(access_token, 0.0))
+        started = float(attempt_started) if attempt_started is not None else now
+        previous_streak = int(self._image_cooldown_streak.get(access_token, 0) or 0)
+        if current_until <= 0.0 or current_until <= started:
+            streak = previous_streak + 1
+        else:
+            streak = max(previous_streak, 1)
+        ladder = self._IMAGE_COOLDOWN_LADDERS.get(kind) or self._IMAGE_COOLDOWN_LADDERS["quota"]
+        default_secs = ladder[min(streak, len(ladder)) - 1]
+        apply_secs = float(cooldown_secs) if cooldown_secs and cooldown_secs > 0 else float(default_secs)
+        until = now + apply_secs
+        if until > current_until:
+            self._image_cooldown_until[access_token] = until
+        self._image_cooldown_streak[access_token] = streak
+        self._image_slot_condition.notify_all()
+        account = self._accounts.get(access_token) or {}
+        log_service.add(
+            LOG_TYPE_ACCOUNT,
+            "生图账号进入冷却",
+            {
+                "token": anonymize_token(access_token),
+                "email": str(account.get("email") or ""),
+                "kind": kind,
+                "reason": str(reason or "")[:120],
+                "streak": streak,
+                "cooldown_secs": round(apply_secs, 1),
+            },
+        )
+        return apply_secs
+
+    def record_image_limit_cooldown(
+        self,
+        access_token: str,
+        *,
+        kind: str,
+        cooldown_secs: float = 0.0,
+        reason: str = "",
+        attempt_started: float | None = None,
+    ) -> float:
+        """给账号记一次额度/限流冷却（不负责释放槽位/fail 计数，调用方先 mark_image_result）。"""
+        if not access_token:
+            return 0.0
+        with self._image_slot_condition:
+            token = self._resolve_access_token_locked(access_token)
+            if token not in self._accounts:
+                return 0.0
+            return self._apply_image_cooldown_locked(
+                token,
+                kind=kind,
+                cooldown_secs=cooldown_secs,
+                reason=reason,
+                attempt_started=attempt_started,
+            )
+
+    def record_image_timeout(
+        self,
+        access_token: str,
+        *,
+        attempt_started: float | None = None,
+        reason: str = "",
+    ) -> float:
+        """轮询超时计数：同一账号连续 3 次超时才给短冷却（5 分钟起）。
+
+        单次超时可能是上游慢，不直接拉黑；连续多次仍未出图，才把它摘出候选池，
+        避免一整批请求反复选中同一个慢号/坏号。
+        """
+        if not access_token:
+            return 0.0
+        with self._image_slot_condition:
+            token = self._resolve_access_token_locked(access_token)
+            if token not in self._accounts:
+                return 0.0
+            streak = int(self._image_timeout_streak.get(token, 0) or 0) + 1
+            self._image_timeout_streak[token] = streak
+            if streak < self._IMAGE_TIMEOUT_COOLDOWN_THRESHOLD:
+                return 0.0
+            self._image_timeout_streak[token] = 0
+            return self._apply_image_cooldown_locked(
+                token,
+                kind="timeout",
+                reason=reason or f"连续 {streak} 次轮询超时",
+                attempt_started=attempt_started,
+            )
+
+    def calibrate_account_quota_async(self, access_token: str, event: str = "image_failure_calibrate") -> None:
+        """失败后异步拉一次真实额度（只打 conversation/init），修正本地 quota 漂移。"""
+        if not access_token:
+            return
+        token = self.resolve_access_token(access_token)
+        if not token:
+            return
+        with self._lock:
+            if token in self._quota_calibration_inflight:
+                return
+            if token not in self._accounts:
+                return
+            self._quota_calibration_inflight.add(token)
+
+        def _run() -> None:
+            try:
+                self.fetch_quota_info(token, event=event)
+            except Exception:  # noqa: BLE001
+                # 校准失败不影响请求结果，下次失败/手动刷新会再试
+                pass
+            finally:
+                with self._lock:
+                    self._quota_calibration_inflight.discard(token)
+
+        Thread(target=_run, daemon=True, name="image-quota-calibrate").start()
 
     def fetch_remote_info(
         self,

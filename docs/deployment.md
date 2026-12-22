@@ -380,6 +380,7 @@ docker logs -f chatgpt2api
   选号请求量大幅减少；额度由手动刷新、入池异步刷新与 watcher 更新。
 - **`image_poll_timeout_secs` 只从生图阶段开始计时**：取号排队、上传、bootstrap、
   Sentinel、prepare 不再占用 95 秒预算；首页 bootstrap 解析结果缓存 6 小时。
+- **生图账号级冷却**：上游无图文本会先分类——额度不足（15/30/60/120 分钟）与频率限流（3/6/15/30 分钟）给账号记冷却，冷却中的号不参与选号；内容政策/用户提示词拒绝不冷却、不记账号失败。冷却状态保存在内存中（重启清空），失败后异步校准一次真实额度。无数据迁移。
 - **生图超时诊断**：最终超时会额外写 `image_timeout_diagnostics` 日志，并在调用失败日志详情的 `timeout_summary` / `timeout_diagnostics` 里记录原因归类和各阶段耗时。纯新增日志字段，无数据迁移。
 - **新增可选配置**：`single_image_prompt_enabled`（默认开）、
   `single_image_prompt_suffix`（默认「只生成 1 张」提示词）、

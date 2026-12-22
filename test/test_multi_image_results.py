@@ -491,10 +491,12 @@ class MultiImageResultTests(unittest.TestCase):
 
         with (
             mock.patch.dict(config.data, {"image_poll_timeout_secs": 1}),
-            mock.patch("services.protocol.conversation.time.monotonic", side_effect=[100.0, 100.1, 101.2]),
+            mock.patch("services.protocol.conversation.time.monotonic", side_effect=[100.0, 100.1, 100.1, 101.2]),
+            mock.patch("services.protocol.conversation._schedule_quota_calibration", return_value=None),
             mock.patch("services.protocol.conversation.account_service.get_available_access_token", return_value=token) as get_token,
             mock.patch("services.protocol.conversation.account_service.get_account", return_value={"email": "a@example.test"}),
             mock.patch("services.protocol.conversation.account_service.mark_image_result"),
+            mock.patch("services.protocol.conversation.account_service.record_image_timeout"),
             mock.patch("services.protocol.conversation.OpenAIBackendAPI", return_value=backend),
             mock.patch("services.protocol.conversation.stream_image_outputs", side_effect=fail_poll),
         ):

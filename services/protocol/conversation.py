@@ -16,6 +16,7 @@ from PIL import Image
 
 from services.account_service import account_service
 from services.config import config
+from services.image_error_classify import classify_assistant_no_image_text
 from services.image_storage_service import image_storage_service
 from services.openai_backend_api import (
     ImageContentPolicyError,
@@ -74,6 +75,37 @@ class ImageGenerationError(Exception):
         if self.account_email:
             error_dict["error"]["account_email"] = self.account_email
         return error_dict
+
+
+class ImageAssistantTextError(Exception):
+    """上游 SSE 只返回了无图文本（配额/限流/内容政策/技术故障），已归类。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str,
+        cooldown_secs: float = 0.0,
+        reason: str = "",
+        account_email: str = "",
+        conversation_id: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.cooldown_secs = float(cooldown_secs or 0.0)
+        self.reason = reason
+        self.account_email = account_email
+        self.conversation_id = conversation_id
+
+
+def _schedule_quota_calibration(access_token: str) -> None:
+    """失败后异步校准一次账号额度（测试里可 patch 掉）。"""
+    if not access_token:
+        return
+    try:
+        account_service.calibrate_account_quota_async(access_token)
+    except Exception:
+        pass
 
 
 # 生图超时对外的统一文案。
@@ -1680,9 +1712,22 @@ def stream_image_outputs(
         # 尝试从 /backend-api/tasks/ 获取详细错误信息
         detailed_error = _get_detailed_error_from_tasks(backend, conversation_id)
         error_text = detailed_error or message or "Image generation was rejected by upstream policy."
+        try:
+            setattr(backend, "image_stream_decision", {
+                "kind": "content_policy",
+                "cooldown_secs": 0.0,
+                "reason": "上游标记 blocked（内容政策/安全拦截）",
+                "message_preview": str(error_text or "")[:200],
+            })
+        except Exception:
+            pass
         yield ImageOutput(kind="message", model=request.model, index=index, total=total, text=error_text, conversation_id=conversation_id)
         return
     should_poll_for_image = bool(request.images) or last.get("turn_use_case") == "image gen"
+    no_image_decision = None
+    if message and not file_ids and not sediment_ids and not is_text_reply:
+        # 只有明确命中配额/限流/内容政策/技术故障才提前返回；未知文本仍走原轮询
+        no_image_decision = classify_assistant_no_image_text(message)
     try:
         setattr(backend, "image_stream_result", {
             "conversation_id": conversation_id,
@@ -1694,10 +1739,31 @@ def stream_image_outputs(
             "tool_invoked": last.get("tool_invoked"),
             "turn_use_case": last.get("turn_use_case"),
             "should_poll_for_image": should_poll_for_image,
-            "message_preview": message[:200] if is_text_reply else "",
+            "no_image_kind": no_image_decision.kind if no_image_decision else "",
+            "message_preview": message[:200] if (is_text_reply or no_image_decision) else "",
         })
     except Exception:
         pass
+    if no_image_decision is not None and no_image_decision.kind != "unknown":
+        try:
+            setattr(backend, "image_stream_decision", {
+                "kind": no_image_decision.kind,
+                "cooldown_secs": no_image_decision.cooldown_secs,
+                "reason": no_image_decision.reason,
+                "message_preview": message[:200],
+            })
+        except Exception:
+            pass
+        logger.warning({
+            "event": "image_stream_no_image_text",
+            "conversation_id": conversation_id,
+            "kind": no_image_decision.kind,
+            "reason": no_image_decision.reason,
+            "cooldown_secs": no_image_decision.cooldown_secs,
+            "message_preview": message[:200],
+        })
+        yield ImageOutput(kind="message", model=request.model, index=index, total=total, text=message, conversation_id=conversation_id)
+        return
     if message and not file_ids and not sediment_ids and not should_poll_for_image and not is_text_reply:
         yield ImageOutput(kind="message", model=request.model, index=index, total=total, text=message, conversation_id=conversation_id)
         return
@@ -2133,12 +2199,15 @@ def _generate_single_image(
     MAX_POLL_TIMEOUT_RETRIES = 4
     # 文件服务并发限流最大重试次数（换账号重试）
     MAX_CONCURRENCY_RETRIES = 3
+    # 上游无图文本明确是额度/限流时，最多换几个账号快速重试
+    MAX_LIMIT_RETRIES = 5
 
     text_reply_retry_count = 0
     tls_retry_count = 0
     conn_timeout_retry_count = 0
     poll_timeout_retry_count = 0
     concurrency_retry_count = 0
+    limit_retry_count = 0
     # 本次请求已经用过的账号（超出额度的、或超时后换号重试时避开它们）
     tried_tokens: set[str] = set()
     account_email = ""
@@ -2175,6 +2244,7 @@ def _generate_single_image(
             )
             raise exc
         attempt_started = time.time()
+        attempt_started_mono = time.monotonic()
         queue_started = time.time()
         try:
             if request.progress_callback:
@@ -2208,6 +2278,7 @@ def _generate_single_image(
         tried_tokens.add(token)
 
         emitted_for_token = False
+        emitted_visible_text = False
         returned_message = False
         returned_result = False
         account = account_service.get_account(token) or {}
@@ -2236,16 +2307,29 @@ def _generate_single_image(
             for output in stream_fn(backend, request, index, total):
                 if account_email and not output.account_email:
                     output.account_email = account_email
-                if output.kind == "message" and request.message_as_error:
-                    raise ImageGenerationError(
-                        output.text or "Image generation was rejected by upstream policy.",
-                        status_code=400,
-                        error_type="invalid_request_error",
-                        code="content_policy_violation",
-                        account_email=account_email,
-                        conversation_id=output.conversation_id,
-                    )
+                if output.kind == "message":
+                    decision = getattr(backend, "image_stream_decision", None)
+                    if isinstance(decision, dict) and decision.get("kind"):
+                        raise ImageAssistantTextError(
+                            output.text or "Image generation was rejected by upstream policy.",
+                            kind=str(decision.get("kind") or ""),
+                            cooldown_secs=float(decision.get("cooldown_secs") or 0.0),
+                            reason=str(decision.get("reason") or ""),
+                            account_email=account_email,
+                            conversation_id=output.conversation_id,
+                        )
+                    if request.message_as_error:
+                        raise ImageGenerationError(
+                            output.text or "Image generation was rejected by upstream policy.",
+                            status_code=400,
+                            error_type="invalid_request_error",
+                            code="content_policy_violation",
+                            account_email=account_email,
+                            conversation_id=output.conversation_id,
+                        )
                 emitted_for_token = True
+                if output.kind in {"result", "message"} or (output.kind == "progress" and output.text):
+                    emitted_visible_text = True
                 returned_message = output.kind == "message"
                 returned_result = returned_result or output.kind == "result"
                 if (
@@ -2264,10 +2348,10 @@ def _generate_single_image(
                     output.data = output.data[:1]
                 outputs.append(output)
             if returned_message:
-                account_service.mark_image_result(token, False)
+                account_service.mark_image_result(token, False, attempt_started=attempt_started_mono)
                 return outputs
             if not returned_result:
-                account_service.mark_image_result(token, False)
+                account_service.mark_image_result(token, False, attempt_started=attempt_started_mono)
                 if emitted_for_token:
                     conv_id = outputs[-1].conversation_id if outputs else ""
                     raise ImageGenerationError(
@@ -2279,10 +2363,87 @@ def _generate_single_image(
                         conversation_id=conv_id,
                     )
                 return outputs
-            account_service.mark_image_result(token, True)
+            account_service.mark_image_result(token, True, attempt_started=attempt_started_mono)
             return outputs
+        except ImageAssistantTextError as exc:
+            # 上游 SSE 只返回了可归类的无图文本：
+            #   · 内容政策/用户提示词导致 → 不冷却、不记账号失败、不换号，直接 400
+            #   · 技术故障 → 不冷却、不记账号失败，直接 502
+            #   · 额度不足/限流 → 记账号级冷却（阶梯），快速换个账号再试
+            logger.warning({
+                "event": "image_assistant_text_error",
+                "account_email": account_email,
+                "index": index,
+                "kind": exc.kind,
+                "reason": exc.reason,
+                "cooldown_secs": exc.cooldown_secs,
+                "conversation_id": exc.conversation_id,
+                "error": str(exc)[:300],
+            })
+            if exc.kind == "content_policy":
+                # 内容政策/提示词问题与账号无关：不冷却、不记失败、不换号
+                account_service.mark_image_result(
+                    token, False, count_fail=False, attempt_started=attempt_started_mono
+                )
+                raise ImageGenerationError(
+                    str(exc) or "Image generation was rejected by upstream policy.",
+                    status_code=400,
+                    error_type="invalid_request_error",
+                    code="content_policy_violation",
+                    account_email=account_email,
+                    conversation_id=exc.conversation_id,
+                ) from exc
+            if exc.kind == "technical":
+                account_service.mark_image_result(
+                    token, False, count_fail=False, attempt_started=attempt_started_mono
+                )
+                raise ImageGenerationError(
+                    str(exc) or "upstream image service temporarily unavailable",
+                    status_code=502,
+                    error_type="server_error",
+                    code="upstream_error",
+                    account_email=account_email,
+                    conversation_id=exc.conversation_id,
+                ) from exc
+            # 额度不足 / 频率限流：账号级冷却（阶梯 + 文案里的恢复时间更优先）
+            account_service.mark_image_result(
+                token,
+                False,
+                kind=exc.kind,
+                cooldown_secs=exc.cooldown_secs,
+                reason=exc.reason or str(exc)[:120],
+                attempt_started=attempt_started_mono,
+            )
+            _schedule_quota_calibration(token)
+            limit_retry_count += 1
+            if (
+                not emitted_visible_text
+                and limit_retry_count <= MAX_LIMIT_RETRIES
+                and request_deadline > time.monotonic()
+            ):
+                logger.warning({
+                    "event": "image_limit_account_retry",
+                    "account_email": account_email,
+                    "index": index,
+                    "kind": exc.kind,
+                    "retry_count": limit_retry_count,
+                    "conversation_id": exc.conversation_id,
+                })
+                continue
+            raise ImageGenerationError(
+                "no available image quota" if exc.kind == "quota" else "rate limit exceeded",
+                status_code=429,
+                error_type="insufficient_quota" if exc.kind == "quota" else "rate_limit_error",
+                code="insufficient_quota" if exc.kind == "quota" else "rate_limit_exceeded",
+                account_email=account_email,
+                conversation_id=exc.conversation_id,
+            ) from exc
         except ImagePollTimeoutError as exc:
-            account_service.mark_image_result(token, False)
+            account_service.mark_image_result(token, False, attempt_started=attempt_started_mono)
+            account_service.record_image_timeout(
+                token, attempt_started=attempt_started_mono, reason="生图轮询超时"
+            )
+            _schedule_quota_calibration(token)
             if account_email:
                 setattr(exc, "account_email", account_email)
             attempt_diag["outcome"] = "timeout_poll"
@@ -2326,7 +2487,10 @@ def _generate_single_image(
             )
             raise
         except ImageContentPolicyError as exc:
-            account_service.mark_image_result(token, False)
+            # 内容政策/提示词拒绝：账号无辜，不记失败、不冷却
+            account_service.mark_image_result(
+                token, False, count_fail=False, attempt_started=attempt_started_mono
+            )
             logger.warning({
                 "event": "image_stream_content_policy_error",
                 "request_token": token,
@@ -2343,7 +2507,13 @@ def _generate_single_image(
                 conversation_id=getattr(exc, "conversation_id", ""),
             ) from exc
         except ImageGenerationError as exc:
-            account_service.mark_image_result(token, False)
+            is_policy_error = str(getattr(exc, "code", "") or "") == "content_policy_violation"
+            account_service.mark_image_result(
+                token,
+                False,
+                count_fail=not is_policy_error,
+                attempt_started=attempt_started_mono,
+            )
             if account_email and not getattr(exc, "account_email", ""):
                 exc.account_email = account_email
             error_text = str(exc)
@@ -2388,7 +2558,12 @@ def _generate_single_image(
             cooldown_secs = float(config.image_timeout_retry_secs) if (
                 isinstance(exc, ImageStreamHardTimeoutError) or is_image_concurrency_error(exc)
             ) else 0.0
-            account_service.mark_image_result(token, False, cooldown_secs=cooldown_secs)
+            account_service.mark_image_result(
+                token,
+                False,
+                cooldown_secs=cooldown_secs,
+                attempt_started=attempt_started_mono,
+            )
             last_error = str(exc)
             attempt_diag["outcome"] = (
                 "timeout_stream" if isinstance(exc, ImageStreamHardTimeoutError)

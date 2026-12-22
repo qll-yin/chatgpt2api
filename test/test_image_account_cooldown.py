@@ -1,0 +1,273 @@
+"""账号级冷却 + 无图文本分类测试。"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+os.environ.setdefault("CHATGPT2API_AUTH_KEY", "test-auth")
+
+from pathlib import Path
+from unittest import mock
+
+from services.account_service import AccountService
+from services.config import config
+from services.image_error_classify import (
+    classify_assistant_no_image_text,
+    parse_recovery_seconds,
+)
+from services.protocol.conversation import (
+    ConversationRequest,
+    ImageGenerationError,
+    ImageOutput,
+    _generate_single_image,
+    stream_image_outputs,
+)
+from services.storage.json_storage import JSONStorageBackend
+
+
+class ImageNoImageTextClassifierTests(unittest.TestCase):
+    def test_quota_texts(self):
+        for text in (
+            "已达到图像生成上限，请稍后再试",
+            "你的套餐额度不足，无法生成图片",
+            "You've reached your image generation limit",
+            "image generation limit reached, more images will be available after 2 hours",
+        ):
+            decision = classify_assistant_no_image_text(text)
+            self.assertEqual(decision.kind, "quota", text)
+
+    def test_quota_text_parses_recovery_time(self):
+        decision = classify_assistant_no_image_text("生图额度已用完，请等待2小时30分钟后恢复")
+        self.assertEqual(decision.kind, "quota")
+        self.assertEqual(decision.cooldown_secs, 9000.0)
+        self.assertEqual(parse_recovery_seconds("in 15 minutes"), 900.0)
+
+    def test_rate_limit_texts(self):
+        for text in (
+            "生成过于频繁，触发频率限制",
+            "Too many requests, please slow down",
+            "rate limit exceeded",
+        ):
+            decision = classify_assistant_no_image_text(text)
+            self.assertEqual(decision.kind, "rate_limit", text)
+
+    def test_content_policy_is_not_cooldown(self):
+        for text in (
+            "你的提示词违反内容政策，无法生成",
+            "This request violates our content policy",
+            "涉及版权内容，不能生成",
+        ):
+            decision = classify_assistant_no_image_text(text)
+            self.assertEqual(decision.kind, "content_policy", text)
+            self.assertEqual(decision.cooldown_secs, 0.0)
+
+    def test_technical_and_unknown(self):
+        decision = classify_assistant_no_image_text("遇到技术错误，请稍后重试")
+        self.assertEqual(decision.kind, "technical")
+        decision = classify_assistant_no_image_text("好的，我理解你的要求，图片正在准备中")
+        self.assertEqual(decision.kind, "unknown")
+        self.assertEqual(decision.cooldown_secs, 0.0)
+        self.assertEqual(classify_assistant_no_image_text("").kind, "unknown")
+
+
+class AccountCooldownTests(unittest.TestCase):
+    def _service(self, accounts=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        service = AccountService(JSONStorageBackend(Path(tmp.name) / "accounts.json"))
+        service.add_account_items(accounts or [
+            {"access_token": "token-1", "type": "Plus", "status": "正常", "quota": 5},
+        ])
+        return service
+
+    def test_quota_cooldown_ladder_and_concurrent_does_not_bump(self):
+        service = self._service()
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0):
+            service.mark_image_result(
+                "token-1", False, kind="quota", reason="quota text", attempt_started=999.0
+            )
+            self.assertEqual(service._image_cooldown_streak["token-1"], 1)
+            self.assertEqual(service._image_cooldown_until["token-1"], 1000.0 + 15 * 60)
+
+            # 同批并发请求：attempt_started 早于冷却截止时间，不应再升档
+            service.mark_image_result(
+                "token-1", False, kind="quota", reason="quota text", attempt_started=990.0
+            )
+            self.assertEqual(service._image_cooldown_streak["token-1"], 1)
+            self.assertLessEqual(service._image_cooldown_until["token-1"], 1000.0 + 15 * 60)
+
+        # 冷却到期后再次失败：streak → 2，冷却 30 分钟
+        with mock.patch("services.account_service.time.monotonic", return_value=2000.0):
+            service.mark_image_result(
+                "token-1", False, kind="quota", reason="quota text", attempt_started=1901.0
+            )
+            self.assertEqual(service._image_cooldown_streak["token-1"], 2)
+            self.assertEqual(service._image_cooldown_until["token-1"], 2000.0 + 30 * 60)
+
+    def test_explicit_recovery_seconds_override_ladder(self):
+        service = self._service()
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0):
+            service.mark_image_result(
+                "token-1", False, kind="quota", cooldown_secs=9000.0,
+                reason="2小时30分钟后恢复", attempt_started=999.0,
+            )
+            self.assertEqual(service._image_cooldown_until["token-1"], 1000.0 + 9000.0)
+
+    def test_probe_single_concurrency_then_success_clears_cooldown(self):
+        service = self._service([
+            {"access_token": "token-1", "type": "Plus", "status": "正常", "quota": 5},
+        ])
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0):
+            service.mark_image_result(
+                "token-1", False, kind="quota", reason="quota", attempt_started=999.0
+            )
+        # 冷却到期：只允许一个并发探活
+        with mock.patch.dict(config.data, {"image_quota_wait_secs": 0}), \
+                mock.patch("services.account_service.time.monotonic", return_value=1000.0 + 15 * 60 + 1):
+            token = service.get_available_access_token(plan_type="plus")
+            self.assertEqual(token, "token-1")
+            with self.assertRaises(RuntimeError):
+                service.get_available_access_token(plan_type="plus")
+            # 探活成功 → 清冷却/阶梯，恢复正常并发
+            service.mark_image_result(token, True, attempt_started=1000.0 + 15 * 60 + 1)
+            self.assertNotIn("token-1", service._image_cooldown_until)
+            self.assertNotIn("token-1", service._image_cooldown_streak)
+            second = service.get_available_access_token(plan_type="plus")
+            self.assertEqual(second, "token-1")
+            service.release_image_slot(second)
+
+    def test_timeout_streak_only_cools_after_three(self):
+        service = self._service()
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0):
+            for expected_before, expected_after in ((0, 0), (0, 0), (0, 5 * 60)):
+                applied = service.record_image_timeout("token-1", attempt_started=999.0)
+                self.assertEqual(applied, expected_after)
+            self.assertEqual(service._image_cooldown_until["token-1"], 1000.0 + 5 * 60)
+            self.assertEqual(service._image_timeout_streak["token-1"], 0)
+
+    def test_rate_limit_ladder_starts_at_three_minutes(self):
+        service = self._service()
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0):
+            service.mark_image_result(
+                "token-1", False, kind="rate_limit", reason="rate", attempt_started=999.0
+            )
+            self.assertEqual(service._image_cooldown_until["token-1"], 1000.0 + 3 * 60)
+
+
+class AssistantTextIntegrationTests(unittest.TestCase):
+    def test_stream_short_circuits_on_quota_text_without_polling(self):
+        backend = mock.Mock()
+        event = {
+            "type": "conversation.done",
+            "conversation_id": "conv-quota",
+            "file_ids": [],
+            "sediment_ids": [],
+            "text": "已达到图像生成上限，请稍后再试",
+            "tool_invoked": True,
+            "turn_use_case": "image gen",
+            "blocked": False,
+        }
+        with mock.patch(
+            "services.protocol.conversation.conversation_events", return_value=iter([event])
+        ):
+            outputs = list(stream_image_outputs(
+                backend, ConversationRequest(prompt="draw", model="gpt-image-2", n=1)
+            ))
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(outputs[0].kind, "message")
+        self.assertEqual(getattr(backend, "image_stream_decision")["kind"], "quota")
+        backend.resolve_conversation_image_urls.assert_not_called()
+
+    def test_quota_text_cools_account_and_retries_other_account(self):
+        backend = mock.Mock()
+        token = "token-1"
+        seen = []
+
+        def fake_stream(b, _request, _index=1, _total=1):
+            seen.append(getattr(b, "access_token", ""))
+            if len(seen) == 1:
+                b.image_stream_decision = {
+                    "kind": "quota", "cooldown_secs": 0.0, "reason": "生图额度不足",
+                }
+                yield ImageOutput(
+                    kind="message", model="gpt-image-2", index=1, total=1,
+                    text="已达到图像生成上限", conversation_id="conv-1",
+                )
+            else:
+                yield ImageOutput(
+                    kind="result", model="gpt-image-2", index=1, total=1,
+                    data=[{"b64_json": "ok"}], conversation_id="conv-2",
+                )
+
+        with (
+            mock.patch.dict(config.data, {"image_poll_timeout_secs": 30}),
+            mock.patch(
+                "services.protocol.conversation.account_service.get_available_access_token",
+                side_effect=["token-1", "token-2"],
+            ),
+            mock.patch(
+                "services.protocol.conversation.account_service.get_account",
+                side_effect=lambda t: {"email": f"{t}@x.com"},
+            ),
+            mock.patch("services.protocol.conversation.account_service.mark_image_result") as mark,
+            mock.patch("services.protocol.conversation._schedule_quota_calibration") as calibrate,
+            mock.patch("services.protocol.conversation.OpenAIBackendAPI", return_value=backend),
+            mock.patch("services.protocol.conversation.stream_image_outputs", side_effect=fake_stream),
+        ):
+            outputs = _generate_single_image(
+                ConversationRequest(prompt="draw", model="gpt-image-2", n=1), 1, 1
+            )
+
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(outputs[0].kind, "result")
+        # 第一个号失败并带 kind=quota 记冷却；第二个号成功
+        first_call, second_call = mark.call_args_list
+        self.assertEqual(first_call.args[0], "token-1")
+        self.assertEqual(first_call.kwargs.get("kind"), "quota")
+        self.assertEqual(second_call.args[0], "token-2")
+        self.assertTrue(second_call.args[1])
+        calibrate.assert_called_once_with("token-1")
+
+    def test_content_policy_text_does_not_cool_or_count_fail(self):
+        backend = mock.Mock()
+
+        def fake_stream(b, _request, _index=1, _total=1):
+            b.image_stream_decision = {
+                "kind": "content_policy", "cooldown_secs": 0.0, "reason": "内容政策拒绝",
+            }
+            yield ImageOutput(
+                kind="message", model="gpt-image-2", index=1, total=1,
+                text="你的提示词违反内容政策", conversation_id="conv-policy",
+            )
+
+        with (
+            mock.patch.dict(config.data, {"image_poll_timeout_secs": 30}),
+            mock.patch(
+                "services.protocol.conversation.account_service.get_available_access_token",
+                return_value="token-1",
+            ) as pick,
+            mock.patch(
+                "services.protocol.conversation.account_service.get_account",
+                return_value={"email": "a@x.com"},
+            ),
+            mock.patch("services.protocol.conversation.account_service.mark_image_result") as mark,
+            mock.patch("services.protocol.conversation.OpenAIBackendAPI", return_value=backend),
+            mock.patch("services.protocol.conversation.stream_image_outputs", side_effect=fake_stream),
+        ):
+            with self.assertRaises(ImageGenerationError) as ctx:
+                _generate_single_image(
+                    ConversationRequest(prompt="draw", model="gpt-image-2", n=1), 1, 1
+                )
+
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(ctx.exception.code, "content_policy_violation")
+        self.assertEqual(pick.call_count, 1)
+        mark.assert_called_once()
+        self.assertFalse(mark.call_args.kwargs.get("count_fail", True))
+        self.assertIsNone(mark.call_args.kwargs.get("kind"))
+
+
+if __name__ == "__main__":
+    unittest.main()

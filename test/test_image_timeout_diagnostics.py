@@ -135,7 +135,7 @@ class TimeoutDiagnosticsSummaryTests(unittest.TestCase):
             mock.patch.dict(config.data, {"image_poll_timeout_secs": 1}),
             mock.patch(
                 "services.protocol.conversation.time.monotonic",
-                side_effect=[100.0, 100.0, 101.5],
+                side_effect=[100.0, 100.0, 100.0, 101.5],
             ),
             mock.patch(
                 "services.protocol.conversation.account_service.get_available_access_token",
@@ -146,6 +146,8 @@ class TimeoutDiagnosticsSummaryTests(unittest.TestCase):
                 return_value={"email": "diag@example.com"},
             ),
             mock.patch("services.protocol.conversation.account_service.mark_image_result"),
+            mock.patch("services.protocol.conversation.account_service.record_image_timeout"),
+            mock.patch("services.protocol.conversation._schedule_quota_calibration", return_value=None),
             mock.patch("services.protocol.conversation.OpenAIBackendAPI", return_value=backend),
             mock.patch("services.protocol.conversation.stream_image_outputs", side_effect=poll_exc),
             mock.patch("services.protocol.conversation.logger.warning", side_effect=fake_warning),

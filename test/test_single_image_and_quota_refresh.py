@@ -205,7 +205,8 @@ class SingleImageLimitTests(unittest.TestCase):
 
         self.assertEqual(len(outputs), 1)
         self.assertEqual(len(outputs[0].data), 1)
-        mark.assert_called_once_with(token, True)
+        mark.assert_called_once()
+        self.assertEqual(mark.call_args.args[:2], (token, True))
 
     def test_n2_does_not_truncate_single_call_result(self):
         backend = mock.Mock()
