@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.11.15 - 2026-12-22
+
++ [新增] **生图超时诊断**：最终超时时写服务端结构化日志 `image_timeout_diagnostics`，并在「日志管理 → 调用失败详情」增加 `timeout_summary`（一行中文原因摘要：原因归类、预算/实际耗时、账号、阶段耗时、轮询次数与重试原因、task_error）和 `timeout_diagnostics`（完整 JSON）。
+  · 原因归类：`poll_no_result` / `poll_upstream_throttled`（429/503）/ `poll_upstream_error`（5xx）/ `poll_network` / `poll_task_error` / `poll_initial_wait_exhausted` / `sse_hard_timeout` / `retry_budget_exhausted`。
+  · 记录阶段耗时（upload / bootstrap / sentinel / prepare / start_request / sse）、SSE 结束时的 file_ids / turn_use_case / 是否文本回复、轮询 attempts / retry_counts / last_http_status / last_task_error。
+  · `_poll_image_results` 原有 `image_poll_timeout` 日志补 `elapsed_secs` / `retry_counts` / `last_http_status` / `last_error` / `result_ids`，并把轮询明细挂到异常（`poll_diag`）。
++ [测试] 新增 `test/test_image_timeout_diagnostics.py`（6 例）。
+
 ## 1.11.14 - 2026-12-22
 
 + [修复] **生图 401 的 token 失效识别**：后端 401 文案是 `token invalidated (...)`（带空格），以前的 `is_token_invalid_error` 只匹配 `token_invalidated`（下划线），导致选号改为本地校验后，token 过期返回 401 时不会触发刷新 token 重试，而是直接失败。现在兼容空格写法，并额外识别 `UpstreamHTTPError(status=401)`。

@@ -202,6 +202,7 @@ environment:
 - **单图请求（n=1）限制**：系统设置 → 基础设置可配置是否追加「只生成 1 张图」提示词、提示词文本、以及后端是否硬截断只保留 1 张；同时向上游消息 metadata 发送 `image_generation_settings: {image_count: 1, aspect_ratio}`，三层兜底避免一次出多张。硬截断发生在**下载/落盘之前**，多余图片不会被下载或存成孤儿文件
 - **生图请求 401 自动刷新 token 重试**：上游返回 401（含 `token invalidated` 文案）时会强制用 `refresh_token` 换一次 token 再重试，不会直接失败
 - **生图超时的对外提示**：状态码仍为 `502`，message 统一为 `Image generation timed out, please try again`，不再把「已等待多少秒」「去改哪个配置」这类内部细节返回给用户（仍写服务端日志）
+- **生图超时诊断**：超时失败会写服务端结构化日志 `image_timeout_diagnostics`，同时在「日志管理 → 调用失败详情」里给出 `timeout_summary`（一行原因摘要：原因归类、总耗时、账号、各阶段耗时、轮询次数/429 次数、最后 task_error）和 `timeout_diagnostics`（完整明细 JSON）。可快速判断是账号排队、SSE 流太长、轮询一直没结果，还是上游 429/任务报错
 
 ### 图片存储：Cloudflare R2 / S3 兼容
 

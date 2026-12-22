@@ -58,6 +58,9 @@ class ImageGenerationError(Exception):
         self.param = param
         self.account_email = account_email
         self.conversation_id = conversation_id
+        # 超时诊断：失败时由生图链路附上，日志管理详情里会展示摘要 + 结构化明细
+        self.timeout_diagnostics: dict[str, Any] | None = None
+        self.timeout_summary: str = ""
 
     def to_openai_error(self) -> dict[str, Any]:
         error_dict = {
@@ -88,6 +91,206 @@ _IMAGE_TIMEOUT_HINTS = (
     "image stream hard timeout",
     "image generation timed out",
 )
+
+
+def _exc_chain_value(exc: object, *names: str) -> Any:
+    """沿异常链（__cause__ / __context__）找第一个非空属性值。"""
+    seen: set[int] = set()
+    cur: object | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        for name in names:
+            value = getattr(cur, name, None)
+            if value:
+                return value
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return None
+
+
+def resolve_timeout_diagnostics(exc: object) -> dict[str, Any] | None:
+    """从异常（或其包装链）里取超时诊断。"""
+    value = _exc_chain_value(exc, "timeout_diagnostics", "timeout_diag")
+    return value if isinstance(value, dict) and value else None
+
+
+def resolve_timeout_summary(exc: object) -> str:
+    """从异常（或其包装链）里取一行超时原因摘要。"""
+    value = _exc_chain_value(exc, "timeout_summary")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    diag = resolve_timeout_diagnostics(exc)
+    return summarize_timeout_diagnostics(diag) if diag else ""
+
+
+def summarize_timeout_diagnostics(diag: dict[str, Any]) -> str:
+    """把结构化超时诊断压成一行中文，写进调用日志详情（页面「日志详情」可读）。"""
+    if not isinstance(diag, dict):
+        return ""
+    parts: list[str] = []
+    reason = str(diag.get("reason") or "").strip()
+    reason_text = str(diag.get("reason_text") or "").strip()
+    if reason:
+        parts.append(f"原因={reason}({reason_text})" if reason_text else f"原因={reason}")
+    if diag.get("budget_secs") is not None:
+        parts.append(f"预算={diag.get('budget_secs')}s 实际={diag.get('elapsed_secs')}s")
+    if diag.get("account_email"):
+        parts.append(f"账号={diag.get('account_email')}")
+    if diag.get("attempt_count"):
+        parts.append(f"尝试={diag.get('attempt_count')}次")
+    last = diag.get("last_attempt") if isinstance(diag.get("last_attempt"), dict) else {}
+    timings = last.get("stage_timings_ms") if isinstance(last.get("stage_timings_ms"), dict) else {}
+    if timings:
+        timing_text = " ".join(f"{key}={value}ms" for key, value in timings.items() if value is not None)
+        if timing_text:
+            parts.append(f"阶段[{timing_text}]")
+    stream_result = last.get("stream_result") if isinstance(last.get("stream_result"), dict) else {}
+    if stream_result:
+        stream_text = (
+            f"SSE结束 file_ids={stream_result.get('file_ids', 0)} "
+            f"sediment_ids={stream_result.get('sediment_ids', 0)} "
+            f"文本回复={bool(stream_result.get('is_text_reply'))} "
+            f"turn_use_case={stream_result.get('turn_use_case') or '-'}"
+        )
+        if stream_result.get("blocked"):
+            stream_text += " blocked=True"
+        parts.append(stream_text)
+    poll = last.get("poll") if isinstance(last.get("poll"), dict) else {}
+    if poll:
+        poll_text = (
+            f"轮询 {poll.get('elapsed_secs', 0)}s/{poll.get('attempts', 0)}次"
+            f" 初始结果id={poll.get('initial_result_ids', 0)}"
+            f" 最终结果id={poll.get('result_ids', 0)}"
+        )
+        retry_counts = poll.get("retry_counts")
+        if isinstance(retry_counts, dict) and retry_counts:
+            poll_text += " 重试[" + " ".join(f"{k}×{v}" for k, v in retry_counts.items()) + "]"
+        if poll.get("last_http_status") is not None:
+            poll_text += f" 末次HTTP={poll.get('last_http_status')}"
+        if poll.get("initial_wait_exhausted_budget"):
+            poll_text += " 首次等待耗尽预算"
+        parts.append(poll_text)
+        if poll.get("last_task_error"):
+            parts.append(f"task_error={str(poll.get('last_task_error'))[:200]}")
+        if poll.get("last_error"):
+            parts.append(f"poll_error={str(poll.get('last_error'))[:160]}")
+    if last.get("error") and not poll:
+        parts.append(f"error={str(last.get('error'))[:200]}")
+    if diag.get("conversation_id"):
+        parts.append(f"conversation_id={diag.get('conversation_id')}")
+    return "; ".join(parts)
+
+
+def _round_secs(value: float) -> float:
+    try:
+        return round(max(0.0, float(value)), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _round_ms(value: float) -> float:
+    try:
+        return round(max(0.0, float(value)) * 1000, 1)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _snapshot_backend_diag(backend: object) -> dict[str, Any]:
+    """取出生图 backend 上记录的阶段耗时 / SSE 统计 / 会话结果快照。"""
+    out: dict[str, Any] = {}
+    if backend is None:
+        return out
+    timings = getattr(backend, "image_stage_timings", None)
+    if isinstance(timings, dict) and timings:
+        out["stage_timings_ms"] = {str(k): v for k, v in timings.items()}
+    stats = getattr(backend, "image_stream_stats", None)
+    if isinstance(stats, dict) and stats:
+        out["stream_stats"] = dict(stats)
+    result = getattr(backend, "image_stream_result", None)
+    if isinstance(result, dict) and result:
+        out["stream_result"] = dict(result)
+    return out
+
+
+def _classify_timeout_reason(attempt: dict[str, Any] | None, *, has_prior_attempts: bool = False) -> tuple[str, str]:
+    """根据最后一次尝试的明细归类超时原因，返回 (reason, 中文说明)。"""
+    attempt = attempt or {}
+    outcome = str(attempt.get("outcome") or "")
+    poll = attempt.get("poll") if isinstance(attempt.get("poll"), dict) else {}
+    if outcome == "timeout_stream":
+        return "sse_hard_timeout", "SSE 流超过生图预算仍未结束，被硬超时中断"
+    if outcome == "timeout_poll" or poll:
+        if poll.get("last_task_error"):
+            return "poll_task_error", "轮询期间上游任务返回了错误（见 task_error）"
+        if poll.get("initial_wait_exhausted_budget"):
+            return "poll_initial_wait_exhausted", "首次等待（image_poll_initial_wait_secs）就耗尽了剩余预算"
+        retry_counts = poll.get("retry_counts") if isinstance(poll.get("retry_counts"), dict) else {}
+        throttled = sum(v for k, v in retry_counts.items() if k in {"http_429", "http_503"})
+        if throttled:
+            return "poll_upstream_throttled", "轮询期间上游反复 429/503（账号限流或生图队列拥堵）"
+        upstream_errors = sum(v for k, v in retry_counts.items() if k.startswith("http_") and k not in {"http_429", "http_503"})
+        if upstream_errors:
+            return "poll_upstream_error", "轮询期间上游返回 5xx 错误"
+        if retry_counts.get("network"):
+            return "poll_network", "轮询期间网络/代理请求失败"
+        return "poll_no_result", "轮询正常执行但一直没拿到图片结果（上游未完成、仍在排队或未触发图片工具）"
+    if has_prior_attempts:
+        return "retry_budget_exhausted", "前面的尝试失败/超时后，剩余预算不足再开下一轮"
+    if outcome == "error":
+        return "attempt_error", "生图准备/请求阶段失败且预算耗尽"
+    return "timeout", "生图超时"
+
+
+def _emit_timeout_diagnostics(
+        exc: BaseException,
+        *,
+        request: "ConversationRequest",
+        index: int,
+        total: int,
+        budget_secs: float,
+        elapsed_secs: float,
+        attempts: list[dict[str, Any]],
+        reason_override: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    """汇总并记录一次最终生图超时的诊断（服务端结构化日志 + 挂到异常供调用日志展示）。"""
+    attempts = [item for item in attempts if isinstance(item, dict)]
+    last = attempts[-1] if attempts else {}
+    reason, reason_text = reason_override or _classify_timeout_reason(
+        last, has_prior_attempts=len(attempts) > 1
+    )
+    diag: dict[str, Any] = {
+        "reason": reason,
+        "reason_text": reason_text,
+        "budget_secs": round(float(budget_secs), 2),
+        "elapsed_secs": _round_secs(elapsed_secs),
+        "model": str(getattr(request, "model", "") or ""),
+        "index": index,
+        "total": total,
+        "n": int(getattr(request, "n", 1) or 1),
+        "output_format": str(getattr(request, "output_format", "") or ""),
+        "images_count": len(getattr(request, "images", None) or []),
+        "attempt_count": len(attempts),
+        "account_email": str(last.get("email") or ""),
+        "conversation_id": str(last.get("conversation_id") or ""),
+        "last_attempt": last,
+        "attempts": attempts,
+    }
+    exc.timeout_diagnostics = diag  # type: ignore[attr-defined]
+    exc.timeout_summary = summarize_timeout_diagnostics(diag)  # type: ignore[attr-defined]
+    if not getattr(exc, "account_email", ""):
+        try:
+            exc.account_email = diag["account_email"]  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    if not getattr(exc, "conversation_id", "") and diag["conversation_id"]:
+        try:
+            exc.conversation_id = diag["conversation_id"]  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    logger.warning({
+        "event": "image_timeout_diagnostics",
+        **diag,
+    })
+    return diag
 
 
 def is_image_timeout_error(exc: object) -> bool:
@@ -1480,6 +1683,21 @@ def stream_image_outputs(
         yield ImageOutput(kind="message", model=request.model, index=index, total=total, text=error_text, conversation_id=conversation_id)
         return
     should_poll_for_image = bool(request.images) or last.get("turn_use_case") == "image gen"
+    try:
+        setattr(backend, "image_stream_result", {
+            "conversation_id": conversation_id,
+            "file_ids": len(file_ids),
+            "sediment_ids": len(sediment_ids),
+            "message_len": len(message),
+            "is_text_reply": is_text_reply,
+            "blocked": bool(last.get("blocked")),
+            "tool_invoked": last.get("tool_invoked"),
+            "turn_use_case": last.get("turn_use_case"),
+            "should_poll_for_image": should_poll_for_image,
+            "message_preview": message[:200] if is_text_reply else "",
+        })
+    except Exception:
+        pass
     if message and not file_ids and not sediment_ids and not should_poll_for_image and not is_text_reply:
         yield ImageOutput(kind="message", model=request.model, index=index, total=total, text=message, conversation_id=conversation_id)
         return
@@ -1929,15 +2147,35 @@ def _generate_single_image(
     if request.output_format == "gif":
         image_timeout_secs = max(image_timeout_secs, GIF_IMAGE_TIMEOUT_SECS)
     request_deadline = time.monotonic() + image_timeout_secs
+    diag_started = time.time()
+    diag_attempts: list[dict[str, Any]] = []
 
     while True:
         remaining_before_attempt = request_deadline - time.monotonic()
         if remaining_before_attempt <= 0:
-            raise ImagePollTimeoutError(
+            exc = ImagePollTimeoutError(
                 f"ChatGPT 生图超时（已等待 {image_timeout_secs:g} 秒）。"
                 f"当前超时阈值可在 config.json 中调大 image_poll_timeout_secs，"
                 f"也可能是账号被限流或生图队列拥堵导致。"
             )
+            reason_override = (
+                ("retry_budget_exhausted", "前面的尝试超时/失败后，剩余预算不足再开下一轮")
+                if diag_attempts else
+                ("budget_exhausted", "生图预算在开始请求前就已耗尽")
+            )
+            _emit_timeout_diagnostics(
+                exc,
+                request=request,
+                index=index,
+                total=total,
+                budget_secs=image_timeout_secs,
+                elapsed_secs=time.time() - diag_started,
+                attempts=diag_attempts,
+                reason_override=reason_override,
+            )
+            raise exc
+        attempt_started = time.time()
+        queue_started = time.time()
         try:
             if request.progress_callback:
                 request.progress_callback("getting_account")
@@ -1963,6 +2201,7 @@ def _generate_single_image(
                 token = account_service.get_available_access_token(**pick_kwargs)
         except RuntimeError as exc:
             raise ImageGenerationError(str(exc) or "image generation failed", account_email=account_email) from exc
+        queue_wait_ms = round(max(0.0, time.time() - queue_started) * 1000, 1)
 
         # 记住试过的号：超时/失败后重试时避开它（否则会反复挑回同一个号，
         # 把剩下的时间全烧在同一个出口上）
@@ -1973,6 +2212,11 @@ def _generate_single_image(
         returned_result = False
         account = account_service.get_account(token) or {}
         account_email = str(account.get("email") or "").strip()
+        attempt_diag: dict[str, Any] = {
+            "email": account_email,
+            "queue_wait_ms": queue_wait_ms,
+            "started_after_secs": round(max(0.0, time.time() - diag_started), 2),
+        }
         logger.debug({
             "event": "image_account_lookup",
             "token_prefix": token[:12] + "..." if len(token) > 12 else token,
@@ -2041,6 +2285,16 @@ def _generate_single_image(
             account_service.mark_image_result(token, False)
             if account_email:
                 setattr(exc, "account_email", account_email)
+            attempt_diag["outcome"] = "timeout_poll"
+            attempt_diag["elapsed_ms"] = round(max(0.0, time.time() - attempt_started) * 1000, 1)
+            attempt_diag.update(_snapshot_backend_diag(backend))
+            poll_diag = getattr(exc, "poll_diag", None)
+            if isinstance(poll_diag, dict) and poll_diag:
+                attempt_diag["poll"] = poll_diag
+            conv_id = str(getattr(exc, "conversation_id", "") or "")
+            if conv_id:
+                attempt_diag["conversation_id"] = conv_id
+            diag_attempts.append(attempt_diag)
             # 轮询超时：换账号重试
             if not emitted_for_token:
                 poll_timeout_retry_count += 1
@@ -2061,7 +2315,15 @@ def _generate_single_image(
                     "retry_count": poll_timeout_retry_count,
                     "index": index,
                 })
-                raise
+            _emit_timeout_diagnostics(
+                exc,
+                request=request,
+                index=index,
+                total=total,
+                budget_secs=image_timeout_secs,
+                elapsed_secs=time.time() - diag_started,
+                attempts=diag_attempts,
+            )
             raise
         except ImageContentPolicyError as exc:
             account_service.mark_image_result(token, False)
@@ -2128,6 +2390,14 @@ def _generate_single_image(
             ) else 0.0
             account_service.mark_image_result(token, False, cooldown_secs=cooldown_secs)
             last_error = str(exc)
+            attempt_diag["outcome"] = (
+                "timeout_stream" if isinstance(exc, ImageStreamHardTimeoutError)
+                else ("timeout" if is_image_timeout_error(last_error) else "error")
+            )
+            attempt_diag["elapsed_ms"] = round(max(0.0, time.time() - attempt_started) * 1000, 1)
+            attempt_diag["error"] = last_error[:300]
+            attempt_diag.update(_snapshot_backend_diag(backend))
+            diag_attempts.append(attempt_diag)
             logger.warning({
                 "event": "image_stream_fail",
                 "request_token": token,
@@ -2192,7 +2462,22 @@ def _generate_single_image(
                     })
                     _sleep_until_deadline(request_deadline, wait_secs)
                     continue
-            raise ImageGenerationError(image_stream_error_message(last_error), account_email=account_email, conversation_id="") from exc
+            wrapped = ImageGenerationError(
+                image_stream_error_message(last_error),
+                account_email=account_email,
+                conversation_id="",
+            )
+            if isinstance(exc, ImageStreamHardTimeoutError) or is_image_timeout_error(last_error):
+                _emit_timeout_diagnostics(
+                    wrapped,
+                    request=request,
+                    index=index,
+                    total=total,
+                    budget_secs=image_timeout_secs,
+                    elapsed_secs=time.time() - diag_started,
+                    attempts=diag_attempts,
+                )
+            raise wrapped from exc
         finally:
             if backend is not None:
                 backend.close()
@@ -2265,6 +2550,7 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
     # yield 结果：跳过索引顺序限制，不再让低索引失败阻塞高索引成功结果
     emitted = False
     last_error = ""
+    last_exc: Exception | None = None
     # 先 yield 所有成功的结果
     for index in range(1, request.n + 1):
         if index in results:
@@ -2272,7 +2558,8 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
                 emitted = True
                 yield output
         elif index in errors:
-            last_error = str(errors[index])
+            last_exc = errors[index]
+            last_error = str(last_exc)
             if not emitted:
                 logger.warning({
                     "event": "image_parallel_failure_before_success",
@@ -2293,7 +2580,21 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
     if not emitted:
         if not last_error:
             last_error = "no account in the pool could generate images — check account quota and rate-limit status"
-        raise ImageGenerationError(image_stream_error_message(last_error), conversation_id="")
+        wrapped = ImageGenerationError(image_stream_error_message(last_error), conversation_id="")
+        if last_exc is not None:
+            diag = resolve_timeout_diagnostics(last_exc)
+            summary = resolve_timeout_summary(last_exc)
+            if diag:
+                wrapped.timeout_diagnostics = diag
+            if summary:
+                wrapped.timeout_summary = summary
+            email = str(getattr(last_exc, "account_email", "") or "").strip()
+            if email:
+                wrapped.account_email = email
+            conv_id = str(getattr(last_exc, "conversation_id", "") or "").strip()
+            if conv_id:
+                wrapped.conversation_id = conv_id
+        raise wrapped
 
 
 def stream_image_chunks(outputs: Iterable[ImageOutput]) -> Iterator[dict[str, Any]]:

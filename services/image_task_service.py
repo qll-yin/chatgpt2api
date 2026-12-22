@@ -9,7 +9,7 @@ from typing import Any
 
 from services.config import DATA_DIR, config
 from services.content_filter import request_text
-from services.log_service import LOG_TYPE_CALL, log_service, resolve_exception_email
+from services.log_service import LOG_TYPE_CALL, log_service, resolve_exception_email, timeout_detail_extra
 from services.protocol import openai_v1_image_edit, openai_v1_image_generations
 from services.protocol.conversation import effective_image_quality
 from services.storage import runtime_store as store
@@ -308,6 +308,7 @@ class ImageTaskService:
                 status="failed",
                 error=error_message,
                 account_email=account_email,
+                extra_detail=timeout_detail_extra(exc),
             )
 
     def _log_call(
@@ -323,6 +324,7 @@ class ImageTaskService:
         error: str = "",
         urls: list[str] | None = None,
         account_email: str = "",
+        extra_detail: dict[str, object] | None = None,
     ) -> None:
         endpoint = "/v1/images/edits" if mode == "edit" else "/v1/images/generations"
         summary_prefix = "图生图" if mode == "edit" else "文生图"
@@ -345,6 +347,10 @@ class ImageTaskService:
             detail["account_email"] = account_email
         if urls:
             detail["urls"] = list(dict.fromkeys(urls))
+        if extra_detail:
+            for key, value in extra_detail.items():
+                if value not in (None, "", {}, []):
+                    detail[key] = value
         try:
             log_service.add(LOG_TYPE_CALL, f"{summary_prefix}{suffix}", detail)
         except Exception:

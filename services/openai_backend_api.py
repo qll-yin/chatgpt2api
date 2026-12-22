@@ -192,6 +192,11 @@ class OpenAIBackendAPI:
         # 真实实例启用全局首页缓存；测试用 __new__ 构造的对象默认不读缓存。
         self._bootstrap_cache_enabled = True
         self.progress_callback: Callable[[str], None] | None = None
+        # 生图诊断：各阶段耗时（毫秒）、SSE 流统计、SSE 结束时的会话摘要
+        # 超时时由 conversation.py 汇总写进 image_timeout_diagnostics 和调用日志
+        self.image_stage_timings: Dict[str, float] = {}
+        self.image_stream_stats: Dict[str, Any] = {}
+        self.image_stream_result: Dict[str, Any] = {}
         self.session = requests.Session(**proxy_settings.build_session_kwargs(
             account=self.account,
             impersonate=self.fp["impersonate"],
@@ -2359,6 +2364,11 @@ class OpenAIBackendAPI:
         self._add_unique(file_ids, initial_file_ids or [])
         self._add_unique(sediment_ids, initial_sediment_ids or [])
         has_initial_ids = bool(file_ids or sediment_ids)
+        initial_result_ids = len(file_ids) + len(sediment_ids)
+        # 超时诊断用的轮询统计：重试原因分布、末次状态码/错误
+        retry_counts: dict[str, int] = {}
+        last_http_status: int | None = None
+        last_poll_error = ""
         last_hit_key: tuple[tuple[str, ...], tuple[str, ...]] | None = (
             (tuple(file_ids), tuple(sediment_ids)) if has_initial_ids else None
         )
@@ -2387,6 +2397,8 @@ class OpenAIBackendAPI:
 
         def _retry_sleep(reason: str, status_code: int | None, error: str | None, retry_after: int | None) -> bool:
             # retry_after=0 means "retry immediately" — must not be coerced via falsy check.
+            key = f"http_{status_code}" if status_code is not None else reason
+            retry_counts[key] = retry_counts.get(key, 0) + 1
             base = retry_after if retry_after is not None else min(2 ** min(attempt, 4), 16)
             backoff = base + random.uniform(0, 0.5)
             remaining = _remaining()
@@ -2445,12 +2457,14 @@ class OpenAIBackendAPI:
                     timeout_secs=min(60.0, max(0.001, _remaining())),
                 )
             except UpstreamHTTPError as exc:
+                last_http_status = int(exc.status_code)
                 if exc.status_code in (429, 500, 502, 503, 504):
                     if _retry_sleep("upstream_status", exc.status_code, None, exc.retry_after):
                         continue
                     break
                 raise
             except requests.exceptions.RequestException as exc:
+                last_poll_error = str(exc)[:200]
                 if _retry_sleep("network", None, str(exc), None):
                     continue
                 break
@@ -2510,14 +2524,36 @@ class OpenAIBackendAPI:
             wait = min(interval, max(0.0, _remaining()))
             if wait > 0:
                 time.sleep(wait)
+        poll_diag = {
+            "attempts": attempt,
+            "elapsed_secs": round(max(0.0, time.time() - start), 2),
+            "timeout_secs": round(float(timeout_secs), 2),
+            "initial_wait_secs": round(initial_wait, 2),
+            "interval_secs": round(interval, 2),
+            "had_initial_ids": has_initial_ids,
+            "initial_result_ids": initial_result_ids,
+            "result_ids": len(file_ids) + len(sediment_ids),
+            "file_ids": len(file_ids),
+            "sediment_ids": len(sediment_ids),
+            # attempts == 0 means the initial_wait consumed the entire budget — no HTTP attempted.
+            "initial_wait_exhausted_budget": attempt == 0,
+            "retry_counts": dict(retry_counts),
+            "last_http_status": last_http_status,
+            "last_error": last_poll_error,
+            "last_task_error": last_task_error if last_task_error else None,
+        }
         logger.info({
             "event": "image_poll_timeout",
             "conversation_id": conversation_id,
             "timeout_secs": timeout_secs,
             "attempts_made": attempt,
-            # attempts_made == 0 means the initial_wait consumed the entire budget — no HTTP attempted.
             "initial_wait_exhausted_budget": attempt == 0,
             "last_task_error": last_task_error if last_task_error else None,
+            "elapsed_secs": poll_diag["elapsed_secs"],
+            "retry_counts": poll_diag["retry_counts"],
+            "last_http_status": last_http_status,
+            "last_error": last_poll_error or None,
+            "result_ids": poll_diag["result_ids"],
         })
         exc = ImagePollTimeoutError(
             f"ChatGPT 生图超时（已等待 {timeout_secs} 秒）。"
@@ -2527,6 +2563,7 @@ class OpenAIBackendAPI:
         if last_task_error:
             setattr(exc, "task_error", last_task_error)
         setattr(exc, "conversation_id", conversation_id or "")
+        setattr(exc, "poll_diag", poll_diag)
         raise exc
 
     def _get_file_download_url(self, file_id: str, timeout_secs: float = 60.0) -> str:
@@ -2825,6 +2862,24 @@ class OpenAIBackendAPI:
             except Exception:
                 pass
 
+    def _mark_image_stage(self, name: str, started: float) -> None:
+        """记录一个生图子阶段耗时（毫秒），供超时诊断使用。"""
+        timings = getattr(self, "image_stage_timings", None)
+        if not isinstance(timings, dict):
+            timings = {}
+            self.image_stage_timings = timings
+        try:
+            timings[name] = round(max(0.0, time.monotonic() - started) * 1000, 1)
+        except Exception:
+            pass
+
+    def _update_image_stream_stats(self, **updates: Any) -> None:
+        stats = getattr(self, "image_stream_stats", None)
+        if not isinstance(stats, dict):
+            stats = {}
+            self.image_stream_stats = stats
+        stats.update(updates)
+
     def _stream_picture_conversation(
             self,
             prompt: str,
@@ -2834,26 +2889,43 @@ class OpenAIBackendAPI:
     ) -> Iterator[str]:
         if not self.access_token:
             raise RuntimeError("access_token is required for image endpoints")
+        stage_started = time.monotonic()
         self._report_progress("uploading")
         references = [self._upload_image(image, f"image_{idx}.png") for idx, image in enumerate(images, start=1)]
+        self._mark_image_stage("upload", stage_started)
+
+        stage_started = time.monotonic()
         self._report_progress("bootstrapping")
         self._bootstrap()
+        self._mark_image_stage("bootstrap", stage_started)
+
+        stage_started = time.monotonic()
         self._report_progress("getting_token")
         requirements = self._get_chat_requirements()
+        self._mark_image_stage("sentinel", stage_started)
+
+        stage_started = time.monotonic()
         self._report_progress("preparing_conversation")
         conduit_token = self._prepare_image_conversation(prompt, requirements, model)
+        self._mark_image_stage("prepare", stage_started)
         # ⚠️ 超时预算从「生图阶段」开始算：取号、上传、bootstrap、Sentinel、prepare
         #    不占用 image_poll_timeout_secs。以前 deadline 在 _generate_single_image
         #    一开始就设好，准备步骤会吃掉 95 秒预算的一大截，导致正常生图经常
         #    在 60~70 秒时被误判超时。
         if getattr(self, "image_timeout_secs", None) is not None:
             self.image_request_deadline = time.monotonic() + self._image_timeout_budget_secs()
+        stage_started = time.monotonic()
         self._report_progress("starting_generation")
         response = self._start_image_generation(
             prompt, requirements, conduit_token, model, references, image_generation_settings
         )
+        self._mark_image_stage("start_request", stage_started)
         self._report_progress("generating")
-        yield from self._iter_sse_payloads_capped(response, self._image_stream_hard_cap_secs())
+        sse_started = time.monotonic()
+        try:
+            yield from self._iter_sse_payloads_capped(response, self._image_stream_hard_cap_secs())
+        finally:
+            self._mark_image_stage("sse", sse_started)
 
     def _iter_sse_payloads_capped(self, response: Any, hard_cap_secs: float) -> Iterator[str]:
         """Consume an image SSE stream with a wall-clock cap and forced-close fallback."""
@@ -2878,27 +2950,40 @@ class OpenAIBackendAPI:
             f"图片生成流已超过硬上限 {normalized_cap:g} 秒，"
             "已强制中断（上游可能未生成图片）"
         )
+        payload_count = 0
+        timed_out = False
         try:
             for payload in iter_sse_payloads(
                 response,
                 deadline=deadline,
                 timeout_message=timeout_message,
             ):
+                payload_count += 1
                 if forced_close.is_set() or time.monotonic() >= deadline:
+                    timed_out = True
                     raise ImageStreamHardTimeoutError(timeout_message)
                 yield payload
             if forced_close.is_set() or time.monotonic() >= deadline:
+                timed_out = True
                 raise ImageStreamHardTimeoutError(timeout_message)
         except ImageStreamHardTimeoutError:
+            timed_out = True
             raise
         except TimeoutError as exc:
+            timed_out = True
             raise ImageStreamHardTimeoutError(timeout_message) from exc
         except Exception as exc:
             if forced_close.is_set() or time.monotonic() >= deadline:
+                timed_out = True
                 raise ImageStreamHardTimeoutError(timeout_message) from exc
             raise
         finally:
             watchdog.cancel()
+            self._update_image_stream_stats(
+                hard_cap_secs=round(normalized_cap, 2),
+                payloads=payload_count,
+                hard_timeout=timed_out,
+            )
             if not forced_close.is_set():
                 try:
                     self._close_stream_response(response)

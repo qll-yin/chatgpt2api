@@ -312,6 +312,26 @@ def resolve_exception_email(exc: object) -> str:
     return ""
 
 
+def timeout_detail_extra(exc: object) -> dict[str, object]:
+    """从异常链里取超时诊断，供调用日志详情展示（无则返回空 dict）。"""
+    try:
+        from services.protocol.conversation import (
+            resolve_timeout_diagnostics,
+            resolve_timeout_summary,
+        )
+
+        diag = resolve_timeout_diagnostics(exc)
+        if not diag:
+            return {}
+        extra: dict[str, object] = {"timeout_diagnostics": diag}
+        summary = resolve_timeout_summary(exc)
+        if summary:
+            extra["timeout_summary"] = summary
+        return extra
+    except Exception:
+        return {}
+
+
 def _collect_account_emails(value: object) -> list[str]:
     emails: list[str] = []
     if isinstance(value, dict):
@@ -436,13 +456,14 @@ class LoggedCall:
             result = await run_in_threadpool(handler, *args)
         except ImageGenerationError as exc:
             self.log("调用失败", status="failed", error=str(exc), account_email=resolve_exception_email(exc),
-                     conversation_id=getattr(exc, "conversation_id", ""))
+                     conversation_id=getattr(exc, "conversation_id", ""), extra=timeout_detail_extra(exc))
             return _image_error_response(exc)
         except HTTPException as exc:
             self.log("调用失败", status="failed", error=str(exc.detail))
             raise
         except Exception as exc:
-            self.log("调用失败", status="failed", error=str(exc), account_email=resolve_exception_email(exc))
+            self.log("调用失败", status="failed", error=str(exc), account_email=resolve_exception_email(exc),
+                     extra=timeout_detail_extra(exc))
             if self.endpoint.startswith("/v1/images"):
                 return _image_error_response(exc)
             return _protocol_error_response(exc, 502, sse)
@@ -458,13 +479,14 @@ class LoggedCall:
             has_first, first = await run_in_threadpool(_next_item, result)
         except ImageGenerationError as exc:
             self.log("调用失败", status="failed", error=str(exc), account_email=resolve_exception_email(exc),
-                     conversation_id=getattr(exc, "conversation_id", ""))
+                     conversation_id=getattr(exc, "conversation_id", ""), extra=timeout_detail_extra(exc))
             return _image_error_response(exc)
         except HTTPException as exc:
             self.log("调用失败", status="failed", error=str(exc.detail))
             raise
         except Exception as exc:
-            self.log("调用失败", status="failed", error=str(exc), account_email=resolve_exception_email(exc))
+            self.log("调用失败", status="failed", error=str(exc), account_email=resolve_exception_email(exc),
+                     extra=timeout_detail_extra(exc))
             if self.endpoint.startswith("/v1/images"):
                 return _image_error_response(exc)
             return _protocol_error_response(exc, 502, sse)
@@ -493,6 +515,7 @@ class LoggedCall:
                 urls=urls,
                 account_email=(account_emails[0] if account_emails else resolve_exception_email(exc)),
                 conversation_id=(conversation_ids[0] if conversation_ids else getattr(exc, "conversation_id", "")),
+                extra=timeout_detail_extra(exc),
             )
             if self.endpoint.startswith("/v1/images") and not hasattr(exc, "to_openai_error"):
                 from services.protocol.conversation import ImageGenerationError, public_image_error_message
@@ -505,7 +528,8 @@ class LoggedCall:
                          conversation_id=conversation_ids[0] if conversation_ids else "")
 
     def log(self, suffix: str, result: object = None, status: str = "success", error: str = "",
-            urls: list[str] | None = None, account_email: str = "", conversation_id: str = "") -> None:
+            urls: list[str] | None = None, account_email: str = "", conversation_id: str = "",
+            extra: dict[str, object] | None = None) -> None:
         detail = {
             "key_id": self.identity.get("id"),
             "key_name": self.identity.get("name"),
@@ -539,4 +563,8 @@ class LoggedCall:
         collected_urls = [*(urls or []), *_collect_urls(result)]
         if collected_urls and not self.endpoint.startswith("/v1/search"):
             detail["urls"] = list(dict.fromkeys(collected_urls))
+        if extra:
+            for key, value in extra.items():
+                if value not in (None, "", {}, []):
+                    detail[key] = value
         log_service.add(LOG_TYPE_CALL, f"{self.summary}{suffix}", detail)
