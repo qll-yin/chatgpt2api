@@ -98,6 +98,8 @@ class AccountService:
         self._image_cooldown_until: dict[str, float] = {}
         # 账号级冷却升级：连续触发次数 / 连续轮询超时次数；成功后清零
         self._image_cooldown_streak: dict[str, int] = {}
+        # 冷却来源（kind / reason）—— 仅内存展示用，给号池管理显示「等待释放」原因
+        self._image_cooldown_meta: dict[str, dict[str, str]] = {}
         self._image_timeout_streak: dict[str, int] = {}
         self._quota_calibration_inflight: set[str] = set()
         self._token_aliases: dict[str, str] = {}
@@ -549,6 +551,9 @@ class AccountService:
                     self._image_timeout_streak[new_token] = max(
                         old_timeout_streak, int(self._image_timeout_streak.get(new_token, 0))
                     )
+                old_meta = self._image_cooldown_meta.pop(old_token, None)
+                if old_meta:
+                    self._image_cooldown_meta[new_token] = old_meta
             self._accounts[new_token] = account
             self._save_accounts()
             self._image_slot_condition.notify_all()
@@ -1338,17 +1343,41 @@ class AccountService:
         return None
 
     def list_accounts(self) -> list[dict]:
-        """返回所有账号的副本，并为每个账号附加当前图片在途数 image_inflight。
+        """返回所有账号的副本，并为每个账号附加当前图片在途数与冷却等待信息。
 
         image_inflight 为内存态并发计数(账号正在生成、尚未结束的图片数)。号池空闲时
         若某账号该值持续 > 0，说明其并发槽位泄漏、已被静默排除出调度，可借此在 UI 上诊断。
+
+        image_cooldown_remaining_secs > 0 表示账号处于「生图冷却/等待释放」：
+        选号会直接跳过它，UI 需要能把这类账号从「正常可生图」里区分出来。
         """
+        now = time.monotonic()
+        wall_now = time.time()
         with self._lock:
             result = []
             for item in self._accounts.values():
                 account = dict(item)
                 token = account.get("access_token") or ""
                 account["image_inflight"] = int(self._image_inflight.get(token, 0))
+                cooldown_until = float(self._image_cooldown_until.get(token, 0.0))
+                remaining = int(cooldown_until - now + 0.999) if cooldown_until > now else 0
+                if remaining > 0:
+                    meta = self._image_cooldown_meta.get(token) or {}
+                    account["image_cooldown_remaining_secs"] = remaining
+                    account["image_cooldown_until_at"] = datetime.fromtimestamp(
+                        wall_now + (cooldown_until - now)
+                    ).strftime("%Y-%m-%d %H:%M:%S")
+                    account["image_cooldown_kind"] = str(meta.get("kind") or "")
+                    account["image_cooldown_reason"] = str(meta.get("reason") or "")
+                    account["image_cooldown_streak"] = int(
+                        self._image_cooldown_streak.get(token, 0) or 0
+                    )
+                else:
+                    account["image_cooldown_remaining_secs"] = 0
+                    account["image_cooldown_until_at"] = None
+                    account["image_cooldown_kind"] = ""
+                    account["image_cooldown_reason"] = ""
+                    account["image_cooldown_streak"] = 0
                 result.append(account)
             return result
 
@@ -1475,6 +1504,7 @@ class AccountService:
                 self._image_inflight.pop(token, None)
                 self._image_cooldown_until.pop(token, None)
                 self._image_cooldown_streak.pop(token, None)
+                self._image_cooldown_meta.pop(token, None)
                 self._image_timeout_streak.pop(token, None)
                 self._quota_calibration_inflight.discard(token)
             self._token_aliases = {
@@ -1602,6 +1632,10 @@ class AccountService:
                     float(self._image_cooldown_until.get(access_token, 0.0)),
                     time.monotonic() + float(cooldown_secs),
                 )
+                self._image_cooldown_meta[access_token] = {
+                    "kind": "timeout",
+                    "reason": "生图请求失败保护",
+                }
                 self._image_slot_condition.notify_all()
         with self._lock:
             access_token = self._resolve_access_token_locked(access_token)
@@ -1631,6 +1665,7 @@ class AccountService:
                 ):
                     self._image_cooldown_until.pop(access_token, None)
                     self._image_cooldown_streak.pop(access_token, None)
+                    self._image_cooldown_meta.pop(access_token, None)
                     self._image_timeout_streak.pop(access_token, None)
             elif count_fail:
                 next_item["fail"] = int(next_item.get("fail") or 0) + 1
@@ -1696,6 +1731,10 @@ class AccountService:
         if until > current_until:
             self._image_cooldown_until[access_token] = until
         self._image_cooldown_streak[access_token] = streak
+        self._image_cooldown_meta[access_token] = {
+            "kind": str(kind or "quota"),
+            "reason": str(reason or "")[:120],
+        }
         self._image_slot_condition.notify_all()
         account = self._accounts.get(access_token) or {}
         log_service.add(

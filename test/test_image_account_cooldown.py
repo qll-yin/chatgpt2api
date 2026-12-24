@@ -269,5 +269,72 @@ class AssistantTextIntegrationTests(unittest.TestCase):
         self.assertIsNone(mark.call_args.kwargs.get("kind"))
 
 
+class AccountCooldownVisibilityTests(unittest.TestCase):
+    """号池管理需要展示「冷却中（等待释放）」账号及剩余时间。"""
+
+    def _service(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        service = AccountService(JSONStorageBackend(Path(tmp.name) / "accounts.json"))
+        service.add_account_items([
+            {"access_token": "token-1", "type": "Plus", "status": "正常", "quota": 5},
+        ])
+        return service
+
+    def test_list_accounts_exposes_cooldown_wait_fields(self):
+        service = self._service()
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0):
+            service.mark_image_result(
+                "token-1", False, kind="quota", reason="生图额度不足", attempt_started=999.0
+            )
+        with mock.patch("services.account_service.time.monotonic", return_value=1060.0):
+            item = service.list_accounts()[0]
+        # 15 分钟冷却、已过 60 秒 → 还剩 840 秒
+        self.assertEqual(item["image_cooldown_remaining_secs"], 840)
+        self.assertEqual(item["image_cooldown_kind"], "quota")
+        self.assertEqual(item["image_cooldown_reason"], "生图额度不足")
+        self.assertEqual(item["image_cooldown_streak"], 1)
+        self.assertTrue(item["image_cooldown_until_at"])
+
+    def test_list_accounts_clears_fields_after_cooldown_expires(self):
+        service = self._service()
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0):
+            service.mark_image_result(
+                "token-1", False, kind="rate_limit", reason="频率限制", attempt_started=999.0
+            )
+        # rate_limit 第一档 3 分钟（180 秒），到期后再查应不再显示为冷却中
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0 + 181):
+            item = service.list_accounts()[0]
+        self.assertEqual(item["image_cooldown_remaining_secs"], 0)
+        self.assertIsNone(item["image_cooldown_until_at"])
+        self.assertEqual(item["image_cooldown_kind"], "")
+        self.assertEqual(item["image_cooldown_reason"], "")
+        self.assertEqual(item["image_cooldown_streak"], 0)
+
+    def test_timeout_protection_cooldown_is_visible(self):
+        service = self._service()
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0):
+            service.mark_image_result(
+                "token-1", False, cooldown_secs=30, attempt_started=999.0
+            )
+        with mock.patch("services.account_service.time.monotonic", return_value=1005.0):
+            item = service.list_accounts()[0]
+        self.assertEqual(item["image_cooldown_remaining_secs"], 25)
+        self.assertEqual(item["image_cooldown_kind"], "timeout")
+        self.assertEqual(item["image_cooldown_reason"], "生图请求失败保护")
+
+    def test_probe_success_clears_visible_cooldown(self):
+        service = self._service()
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0):
+            service.mark_image_result(
+                "token-1", False, kind="quota", reason="生图额度不足", attempt_started=999.0
+            )
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0 + 901):
+            service.mark_image_result("token-1", True, attempt_started=1000.0 + 901)
+            item = service.list_accounts()[0]
+        self.assertEqual(item["image_cooldown_remaining_secs"], 0)
+        self.assertEqual(item["image_cooldown_kind"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

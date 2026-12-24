@@ -10,6 +10,7 @@ import {
   ChevronRight,
   CircleAlert,
   CircleOff,
+  Clock,
   Copy,
   Download,
   Link2,
@@ -75,6 +76,22 @@ const accountStatusOptions: { label: string; value: AccountStatus | "all" }[] = 
   { label: "禁用", value: "禁用" },
 ];
 
+type AvailabilityFilter = "all" | "available" | "cooling" | "unavailable";
+
+const availabilityOptions: { label: string; value: AvailabilityFilter }[] = [
+  { label: "全部可用情况", value: "all" },
+  { label: "可生图", value: "available" },
+  { label: "冷却等待释放", value: "cooling" },
+  { label: "其它不可用", value: "unavailable" },
+];
+
+const cooldownKindLabels: Record<string, string> = {
+  quota: "额度不足",
+  rate_limit: "频率限制",
+  timeout: "超时保护",
+  cooldown: "失败保护",
+};
+
 const statusMeta: Record<
   AccountStatus,
   {
@@ -91,10 +108,11 @@ const statusMeta: Record<
 const metricCards = [
   { key: "total", label: "账户总数", color: "text-stone-900", icon: UserRound },
   { key: "active", label: "正常账户", color: "text-emerald-600", icon: CheckCircle2 },
+  { key: "cooling", label: "冷却等待释放", color: "text-amber-600", icon: Clock },
   { key: "limited", label: "限流账户", color: "text-orange-500", icon: CircleAlert },
   { key: "abnormal", label: "异常账户", color: "text-rose-500", icon: CircleOff },
   { key: "disabled", label: "禁用账户", color: "text-stone-500", icon: Ban },
-  { key: "quota", label: "剩余额度", color: "text-blue-500", icon: RefreshCw },
+  { key: "quota", label: "可调度额度", color: "text-blue-500", icon: RefreshCw },
 ] as const;
 
 function formatCompact(value: number) {
@@ -106,6 +124,40 @@ function formatCompact(value: number) {
 
 function formatQuota(account: Account) {
   return String(Math.max(0, account.quota));
+}
+
+function cooldownRemainingSecs(account: Account) {
+  return Math.max(0, Number(account.image_cooldown_remaining_secs ?? 0));
+}
+
+function isImageCooling(account: Account) {
+  return cooldownRemainingSecs(account) > 0;
+}
+
+function isImageSchedulable(account: Account) {
+  return account.status === "正常" && Math.max(0, Number(account.quota)) > 0 && !isImageCooling(account);
+}
+
+function formatCooldownWait(seconds: number) {
+  const total = Math.max(0, Math.ceil(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) return `${hours}小时${minutes}分${secs}秒`;
+  if (minutes > 0) return `${minutes}分${secs}秒`;
+  return `${secs}秒`;
+}
+
+function cooldownKindLabel(account: Account) {
+  return cooldownKindLabels[String(account.image_cooldown_kind ?? "")] || "冷却保护";
+}
+
+function formatCooldownUntil(value?: string | null) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const pad = (num: number) => String(num).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
 function formatRestoreAt(value?: string | null) {
@@ -133,7 +185,9 @@ function formatRestoreAt(value?: string | null) {
 }
 
 function formatQuotaSummary(accounts: Account[]) {
-  const availableAccounts = accounts.filter((account) => account.status === "正常");
+  // 只把「可调度」的账号额度计入可见剩余额度：冷却等待中的账号虽然 status 仍为正常，
+  // 但选号会跳过它们，算进来会让人误以为还有几百张可用。
+  const availableAccounts = accounts.filter(isImageSchedulable);
   return formatCompact(availableAccounts.reduce((sum, account) => sum + Math.max(0, account.quota), 0));
 }
 
@@ -177,6 +231,7 @@ function AccountsPageContent() {
   const [query, setQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState<AccountStatus | "all">("all");
+  const [availabilityFilter, setAvailabilityFilter] = useState<AvailabilityFilter>("all");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState("10");
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
@@ -268,9 +323,14 @@ function AccountsPageContent() {
         normalizedQuery.length === 0 || (account.email ?? "").toLowerCase().includes(normalizedQuery);
       const typeMatched = typeFilter === "all" || displayAccountType(account) === typeFilter;
       const statusMatched = statusFilter === "all" || account.status === statusFilter;
-      return searchMatched && typeMatched && statusMatched;
+      const availabilityMatched =
+        availabilityFilter === "all" ||
+        (availabilityFilter === "available" && isImageSchedulable(account)) ||
+        (availabilityFilter === "cooling" && isImageCooling(account)) ||
+        (availabilityFilter === "unavailable" && !isImageSchedulable(account) && !isImageCooling(account));
+      return searchMatched && typeMatched && statusMatched && availabilityMatched;
     });
-  }, [accounts, query, statusFilter, typeFilter]);
+  }, [accounts, query, statusFilter, typeFilter, availabilityFilter]);
 
   const pageCount = Math.max(1, Math.ceil(filteredAccounts.length / Number(pageSize)));
   const safePage = Math.min(page, pageCount);
@@ -282,12 +342,13 @@ function AccountsPageContent() {
   const summary = useMemo(() => {
     const total = accounts.length;
     const active = accounts.filter((item) => item.status === "正常").length;
+    const cooling = accounts.filter(isImageCooling).length;
     const limited = accounts.filter((item) => item.status === "限流").length;
     const abnormal = accounts.filter((item) => item.status === "异常").length;
     const disabled = accounts.filter((item) => item.status === "禁用").length;
     const quota = formatQuotaSummary(accounts);
 
-    return { total, active, limited, abnormal, disabled, quota };
+    return { total, active, cooling, limited, abnormal, disabled, quota };
   }, [accounts]);
 
   const accountTypeOptions = useMemo(
@@ -428,7 +489,7 @@ function AccountsPageContent() {
     const baseLimited = baseAccountsList.filter((a) => a.status === "限流").length;
     const baseAbnormal = baseAccountsList.filter((a) => a.status === "异常").length;
     const baseDisabled = baseAccountsList.filter((a) => a.status === "禁用").length;
-    const baseNormalAccounts = baseAccountsList.filter((a) => a.status === "正常");
+    const baseNormalAccounts = baseAccountsList.filter(isImageSchedulable);
     const baseQuotaNum = baseNormalAccounts.reduce((s, a) => s + Math.max(0, a.quota), 0);
 
     // 显示进度条（只显示当前任务，不含分类统计）
@@ -482,6 +543,7 @@ function AccountsPageContent() {
               setRefreshSummary({
                 total: accounts.length,
                 active: runningActive,
+                cooling: summary.cooling,
                 limited: runningLimited,
                 abnormal: runningAbnormal,
                 disabled: runningDisabled,
@@ -670,6 +732,7 @@ function AccountsPageContent() {
               setRefreshSummary({
                 total: accounts.length,
                 active: runningActive,
+                cooling: summary.cooling,
                 limited: baseLimited,
                 abnormal: runningAbnormal,
                 disabled: runningDisabled,
@@ -1010,7 +1073,7 @@ function AccountsPageContent() {
       </Dialog>
 
       <section className="space-y-3">
-        <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
+        <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-4 xl:grid-cols-7">
           {metricCards.map((item) => {
             const Icon = item.icon;
             const value = (refreshSummary ?? summary)[item.key];
@@ -1126,6 +1189,24 @@ function AccountsPageContent() {
                 ))}
               </SelectContent>
             </Select>
+            <Select
+              value={availabilityFilter}
+              onValueChange={(value) => {
+                setAvailabilityFilter(value as AvailabilityFilter);
+                setPage(1);
+              }}
+            >
+              <SelectTrigger className="h-10 w-full rounded-xl border-stone-200 bg-white/85 lg:w-[170px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {availabilityOptions.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
         </div>
 
@@ -1234,6 +1315,11 @@ function AccountsPageContent() {
                   {currentRows.map((account) => {
                     const status = statusMeta[account.status];
                     const StatusIcon = status.icon;
+                    const cooling = isImageCooling(account);
+                    const coolingRemaining = cooldownRemainingSecs(account);
+                    const coolingTitle = `冷却等待释放（${cooldownKindLabel(account)}${
+                      account.image_cooldown_reason ? `：${account.image_cooldown_reason}` : ""
+                    }）${account.image_cooldown_until_at ? `，预计 ${account.image_cooldown_until_at} 释放` : ""}`;
 
                     return (
                       <tr
@@ -1279,13 +1365,25 @@ function AccountsPageContent() {
                           </Badge>
                         </td>
                         <td className="px-4 py-3">
-                          <Badge
-                            variant={status.badge}
-                            className="inline-flex items-center gap-1 rounded-md px-2 py-1"
-                          >
-                            <StatusIcon className="size-3.5" />
-                            {account.status}
-                          </Badge>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge
+                              variant={status.badge}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1"
+                            >
+                              <StatusIcon className="size-3.5" />
+                              {account.status}
+                            </Badge>
+                            {cooling ? (
+                              <Badge
+                                variant="warning"
+                                className="inline-flex items-center gap-1 rounded-md px-2 py-1"
+                                title={coolingTitle}
+                              >
+                                <Clock className="size-3.5" />
+                                冷却 {formatCooldownWait(coolingRemaining)}
+                              </Badge>
+                            ) : null}
+                          </div>
                         </td>
                         <td className="px-4 py-3">
                           <div className="text-xs leading-5 text-stone-500">{account.email ?? "—"}</div>
@@ -1310,7 +1408,13 @@ function AccountsPageContent() {
                           {(() => {
                             const restore = formatRestoreAt(account.restore_at);
                             return (
-                              <div className="space-y-0.5">
+                              <div className="space-y-0.5" title={cooling ? coolingTitle : undefined}>
+                                {cooling ? (
+                                  <div className="font-medium text-amber-600">
+                                    队列等待释放：{cooldownKindLabel(account)} · 剩 {formatCooldownWait(coolingRemaining)}
+                                    {account.image_cooldown_until_at ? `（${formatCooldownUntil(account.image_cooldown_until_at)} 释放）` : ""}
+                                  </div>
+                                ) : null}
                                 {restore.relative ? <div className="font-medium text-stone-700">{restore.relative}</div> : null}
                                 <div>{restore.absolute}</div>
                               </div>

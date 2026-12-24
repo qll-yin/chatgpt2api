@@ -63,6 +63,16 @@ export type Account = {
   fail: number;
   /** 当前图片在途数(正在生成、尚未结束的图片数)。号池空闲时持续 > 0 表示并发槽位泄漏。 */
   image_inflight?: number;
+  /** 生图冷却剩余秒数；> 0 表示该账号在冷却中（队列等待释放），选号会跳过它。 */
+  image_cooldown_remaining_secs?: number;
+  /** 冷却预计释放时间（服务器本地时间字符串）。 */
+  image_cooldown_until_at?: string | null;
+  /** 冷却类型：quota / rate_limit / timeout / cooldown。 */
+  image_cooldown_kind?: string;
+  /** 进入冷却时的原因说明。 */
+  image_cooldown_reason?: string;
+  /** 连续冷却档位。 */
+  image_cooldown_streak?: number;
   last_used_at?: string | null;
   proxy?: string | null;
 };
