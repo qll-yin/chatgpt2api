@@ -115,7 +115,7 @@ class AccountCooldownTests(unittest.TestCase):
             )
             self.assertEqual(service._image_cooldown_until["token-1"], 1000.0 + 9000.0)
 
-    def test_probe_single_concurrency_then_success_clears_cooldown(self):
+    def test_cooldown_expiry_returns_to_normal_concurrency_and_success_clears(self):
         service = self._service([
             {"access_token": "token-1", "type": "Plus", "status": "正常", "quota": 5},
         ])
@@ -123,20 +123,56 @@ class AccountCooldownTests(unittest.TestCase):
             service.mark_image_result(
                 "token-1", False, kind="quota", reason="quota", attempt_started=999.0
             )
-        # 冷却到期：只允许一个并发探活
-        with mock.patch.dict(config.data, {"image_quota_wait_secs": 0}), \
+        # 冷却到期：账号按正常容量重新调度（不再限制单并发探活）
+        with mock.patch.dict(config.data, {"image_quota_wait_secs": 0, "image_account_concurrency": 3}), \
                 mock.patch("services.account_service.time.monotonic", return_value=1000.0 + 15 * 60 + 1):
-            token = service.get_available_access_token(plan_type="plus")
-            self.assertEqual(token, "token-1")
-            with self.assertRaises(RuntimeError):
+            acquired = [service.get_available_access_token(plan_type="plus") for _ in range(3)]
+            self.assertEqual(set(acquired), {"token-1"})
+            with self.assertRaises(RuntimeError) as ctx:
                 service.get_available_access_token(plan_type="plus")
-            # 探活成功 → 清冷却/阶梯，恢复正常并发
-            service.mark_image_result(token, True, attempt_started=1000.0 + 15 * 60 + 1)
+            self.assertIn("temporarily busy", str(ctx.exception).lower())
+            # 成功结算 → 清冷却/阶梯
+            service.mark_image_result(acquired[0], True, attempt_started=1000.0 + 15 * 60 + 1)
             self.assertNotIn("token-1", service._image_cooldown_until)
             self.assertNotIn("token-1", service._image_cooldown_streak)
-            second = service.get_available_access_token(plan_type="plus")
-            self.assertEqual(second, "token-1")
-            service.release_image_slot(second)
+            self.assertNotIn("token-1", service._image_cooldown_meta)
+            for token in acquired[1:]:
+                service.release_image_slot(token)
+            fourth = service.get_available_access_token(plan_type="plus")
+            self.assertEqual(fourth, "token-1")
+            service.release_image_slot(fourth)
+
+    def test_clear_image_cooldown_releases_account_immediately(self):
+        service = self._service()
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0):
+            service.mark_image_result(
+                "token-1", False, kind="quota", reason="生图额度不足", attempt_started=999.0
+            )
+        with mock.patch.dict(config.data, {"image_quota_wait_secs": 0, "image_account_concurrency": 3}), \
+                mock.patch("services.account_service.time.monotonic", return_value=1060.0):
+            # 冷却中选不到（有候选但不可用 → busy）
+            with self.assertRaises(RuntimeError) as ctx:
+                service.get_available_access_token(plan_type="plus")
+            self.assertIn("temporarily busy", str(ctx.exception).lower())
+            result = service.clear_image_cooldown(["token-1"])
+            self.assertEqual(result["cleared"], 1)
+            item = service.list_accounts()[0]
+            self.assertEqual(item["image_cooldown_remaining_secs"], 0)
+            token = service.get_available_access_token(plan_type="plus")
+            self.assertEqual(token, "token-1")
+            service.release_image_slot(token)
+        # 重复解除返回 0
+        self.assertEqual(service.clear_image_cooldown(["token-1"])["cleared"], 0)
+
+    def test_empty_pool_still_returns_no_available_quota(self):
+        service = self._service([
+            {"access_token": "token-1", "type": "Plus", "status": "正常", "quota": 0},
+        ])
+        with mock.patch.dict(config.data, {"image_quota_wait_secs": 0}):
+            with self.assertRaises(RuntimeError) as ctx:
+                service.get_available_access_token(plan_type="plus")
+        self.assertIn("no available", str(ctx.exception).lower())
+        self.assertNotIn("temporarily busy", str(ctx.exception).lower())
 
     def test_timeout_streak_only_cools_after_three(self):
         service = self._service()

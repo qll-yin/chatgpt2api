@@ -408,6 +408,20 @@ def _image_error_response(exc: Exception) -> JSONResponse:
     # ⚠️ 不能只匹配 "no available image quota"：带 plan 的文案是
     #    "no available plus image quota"，那样会漏判、变成 502。
     _lower_message = message.lower()
+    # 号池暂时没空槽位（全在冷却/在途满/排队超时）：503 可重试，不能返回
+    # 429 insufficient_quota —— 下游平台会把它当成额度永久耗尽并停止调用。
+    if "temporarily busy" in _lower_message or "image_pool_busy" in _lower_message:
+        return openai_error_response(
+            {
+                "error": {
+                    "message": "image quota is temporarily busy, please retry later",
+                    "type": "server_error",
+                    "param": None,
+                    "code": "image_pool_busy",
+                }
+            },
+            503,
+        )
     if "no available" in _lower_message and "image quota" in _lower_message:
         return openai_error_response(
             {

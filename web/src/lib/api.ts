@@ -429,6 +429,14 @@ export async function refreshAccounts(accessTokens: string[]) {
   });
 }
 
+/** 手动解除账号的生图冷却（等待释放）状态 */
+export async function clearAccountCooldown(accessTokens: string[]) {
+  return httpRequest<{ cleared: number }>("/api/accounts/cooldown/clear", {
+    method: "POST",
+    body: { access_tokens: accessTokens },
+  });
+}
+
 /** 按「原代理片段」查号池里有多少账号、涉及哪些代理地址。 */
 export async function countAccountsByProxy(proxy: string) {
   return httpRequest<{

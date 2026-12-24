@@ -19,6 +19,7 @@ import {
   Pencil,
   RefreshCw,
   Search,
+  TimerReset,
   Trash2,
   UserRound,
 } from "lucide-react";
@@ -45,6 +46,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  clearAccountCooldown,
   countAccountsByProxy,
   deleteAccounts,
   fetchAccounts,
@@ -442,6 +444,24 @@ function AccountsPageContent() {
       toast.error(error instanceof Error ? error.message : "改绑失败");
     } finally {
       setIsRebindingProxy(false);
+    }
+  };
+
+  const handleClearCooldown = async (accessTokens: string[]) => {
+    if (accessTokens.length === 0) {
+      toast.error("请先选择要解除冷却的账号");
+      return;
+    }
+    try {
+      const data = await clearAccountCooldown(accessTokens);
+      if (data.cleared > 0) {
+        toast.success(`已解除 ${data.cleared} 个账号的生图冷却`);
+        await loadAccounts(true);
+      } else {
+        toast.info("所选账号当前没有处于冷却状态");
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "解除冷却失败");
     }
   };
 
@@ -1245,6 +1265,16 @@ function AccountsPageContent() {
                 <Button
                   variant="ghost"
                   className="h-8 rounded-lg px-3 text-amber-600 hover:bg-amber-50 hover:text-amber-700"
+                  onClick={() => void handleClearCooldown(selectedTokens)}
+                  disabled={selectedTokens.length === 0}
+                  title="解除所选账号的生图冷却，立即重新参与选号"
+                >
+                  <TimerReset className="size-4" />
+                  解除冷却
+                </Button>
+                <Button
+                  variant="ghost"
+                  className="h-8 rounded-lg px-3 text-amber-600 hover:bg-amber-50 hover:text-amber-700"
                   onClick={() => void handleReLogin(selectedTokens)}
                   disabled={selectedTokens.length === 0 || isRelogining}
                   title="尝试密码登录恢复账号"
@@ -1446,6 +1476,16 @@ function AccountsPageContent() {
                         <td className="px-4 py-3 text-stone-500">{account.fail}</td>
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-1 text-stone-400">
+                            {cooling ? (
+                              <button
+                                type="button"
+                                className="rounded-lg p-2 transition hover:bg-amber-50 hover:text-amber-600"
+                                title="解除冷却（立即重新参与选号）"
+                                onClick={() => void handleClearCooldown([account.access_token])}
+                              >
+                                <TimerReset className="size-4" />
+                              </button>
+                            ) : null}
                             <button
                               type="button"
                               className="rounded-lg p-2 transition hover:bg-stone-100 hover:text-stone-700"

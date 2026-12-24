@@ -189,6 +189,48 @@ class ImageTimeoutMessageTests(unittest.TestCase):
         self.assertNotIn("66.45", body)
 
 
+class ImagePoolBusyResponseTests(unittest.TestCase):
+    """「暂时没空槽位」与「真的没额度」要区分：前者 503 可重试，后者 429 insufficient_quota。"""
+
+    def test_error_response_maps_busy_to_503(self):
+        from services.protocol.conversation import ImageGenerationError
+
+        exc = ImageGenerationError(
+            "image quota is temporarily busy, please retry later",
+            status_code=503,
+            error_type="server_error",
+            code="image_pool_busy",
+        )
+        response = log_service._image_error_response(exc)
+        self.assertEqual(response.status_code, 503)
+        body = response.body.decode("utf-8")
+        self.assertIn("image_pool_busy", body)
+        self.assertIn("temporarily busy", body)
+        self.assertNotIn("insufficient_quota", body)
+
+    def test_generate_single_image_busy_wrapped_as_503(self):
+        from services.account_service import ImagePoolBusyError
+        from services.protocol.conversation import (
+            ConversationRequest,
+            ImageGenerationError,
+            _generate_single_image,
+        )
+
+        with (
+            patch.dict(config.data, {"image_poll_timeout_secs": 30}),
+            patch(
+                "services.protocol.conversation.account_service.get_available_access_token",
+                side_effect=ImagePoolBusyError("image quota is temporarily busy, please retry later"),
+            ),
+        ):
+            with self.assertRaises(ImageGenerationError) as ctx:
+                _generate_single_image(
+                    ConversationRequest(prompt="draw", model="gpt-image-2", n=1), 1, 1
+                )
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(ctx.exception.code, "image_pool_busy")
+
+
 class ConfigDefaultTests(unittest.TestCase):
     def test_default_wait_is_15_seconds(self):
         with _ConfigPatch(image_quota_wait_secs=None):

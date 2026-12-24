@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.11.18 - 2026-12-24
+
++ [修复] **「暂时没空槽位」不再被当成「没额度」**：选号时如果池里还有「正常且 quota>0」的候选，但全在冷却/在途占满/排队超时，改抛 `ImagePoolBusyError`，接口返回 `503`（`code=image_pool_busy`，message `image quota is temporarily busy, please retry later`），不再返回 `429 insufficient_quota` —— 之前下游平台会把它当成额度永久耗尽而直接停止调用。只有池里确实没有任何可用候选时才返回原来的 429。
++ [优化] **冷却到期后按正常并发调度**：去掉「冷却到期只允许单并发探活」的限制（账号各自独立代理 IP，到期后按 `min(image_account_concurrency, 剩余额度)` 正常参与选号）；成功即清零冷却与阶梯。
++ [新增] **手动解除冷却**：号池管理行内按钮与批量操作栏「解除冷却」，新增 `POST /api/accounts/cooldown/clear`；只清内存态冷却字段（冷却截止/阶梯/原因/连续超时计数），不动账号状态与额度，解除后立即重新参与选号。
++ [测试] 新增：池满返回 busy、真空池仍 no available quota、`_image_error_response` busy → 503、`_generate_single_image` busy → 503、冷却到期正常并发、手动解除冷却等用例。
+
 ## 1.11.17 - 2026-12-24
 
 + [新增] **号池管理展示「冷却等待释放」**：账号列表的状态列新增冷却徽章（显示剩余等待时间），恢复时间列新增「队列等待释放 · 原因 · 释放时刻」；`GET /api/accounts` 增加 `image_cooldown_remaining_secs` / `image_cooldown_until_at` / `image_cooldown_kind` / `image_cooldown_reason` / `image_cooldown_streak`（内存态，重启清空）。

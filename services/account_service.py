@@ -44,6 +44,14 @@ def _release_bind_proxies(proxies: list[str]) -> None:
             continue
 
 
+class ImagePoolBusyError(RuntimeError):
+    """号池里还有可用账号，但当前全在冷却/在途占满，排队等待后仍无空闲槽位。
+
+    与「真的没有号/没额度」区分开：这种情况是短暂的，对外应返回 503 可重试，
+    不能返回 429 insufficient_quota（下游会把它当成额度永久耗尽并停止调用）。
+    """
+
+
 class AccountService:
     """账号池服务，使用 token -> account 的 dict 保存账号。"""
 
@@ -1145,10 +1153,9 @@ class AccountService:
         capacity = self._image_slot_capacity(account.get("quota"), max_concurrency)
         if capacity <= 0:
             return False
-        # 冷却到期后的「探活」：cooldown_until 仍保留着过去时间戳（成功才会清掉），
-        # 这期间只允许单并发尝试，避免整池同时放量再次撞限流。
-        if cooldown_until > 0.0:
-            capacity = min(capacity, 1)
+        # 冷却到期后不再限制为单并发探活 —— 账号各自独立代理 IP，到期即按正常容量调度；
+        # 成功才会真正清除冷却与阶梯（cooldown_until 里的旧时间戳留着，下次失败靠
+        # attempt_started 比较决定是否升档）。
         return int(self._image_inflight.get(token, 0)) < capacity
 
     def _list_available_candidate_tokens(
@@ -1179,6 +1186,23 @@ class AccountService:
             if plan_type or source_type else "no available image quota"
         )
         return RuntimeError(message)
+
+    @staticmethod
+    def _image_pool_busy_error(
+            plan_type: str | None = None,
+            source_type: str | None = None,
+    ) -> ImagePoolBusyError:
+        """有候选账号但暂时都没有空闲槽位（冷却中/在途占满/排队超时）。
+
+        ⚠️ 文案**不要**含 "no available"（否则会被 log_service 当成 429 没额度）；
+        log_service 按 "temporarily busy" / image_pool_busy 映射到 503。
+        """
+        label = str(plan_type or source_type or "").strip()
+        message = (
+            f"{label} image quota is temporarily busy, please retry later".replace("  ", " ").strip()
+            if label else "image quota is temporarily busy, please retry later"
+        )
+        return ImagePoolBusyError(message)
 
     def _acquire_next_candidate_token(
             self,
@@ -1212,15 +1236,16 @@ class AccountService:
                     self._image_inflight[token] = int(self._image_inflight.get(token, 0)) + 1
                     return token
                 if not has_eligible:
-                    # 所有候选都被本请求排除过了（已经挨个试过）→ 等也不会变
-                    raise self._no_image_quota_error(plan_type, source_type)
+                    # 候选都在本请求的排除列表里（已经挨个试过）→ 不再等；
+                    # 但池子里确实还有账号，属于临时不可调度，返回 503 busy 而非 429 没额度。
+                    raise self._image_pool_busy_error(plan_type, source_type)
                 # 有账号但都满了（在途吃满额度 / 并发上限 / 冷却中）：
-                # 等某个在途请求结束再重新判断，超过等待上限就明确判没额度。
+                # 等某个在途请求结束再重新判断，超过等待上限按「暂时繁忙」处理。
                 if not deadline:
-                    raise self._no_image_quota_error(plan_type, source_type)
+                    raise self._image_pool_busy_error(plan_type, source_type)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise self._no_image_quota_error(plan_type, source_type)
+                    raise self._image_pool_busy_error(plan_type, source_type)
                 self._image_slot_condition.wait(timeout=min(1.0, remaining))
 
     def release_image_slot(self, access_token: str) -> None:
@@ -1750,6 +1775,47 @@ class AccountService:
             },
         )
         return apply_secs
+
+    def clear_image_cooldown(self, access_tokens: list[str]) -> dict:
+        """手动解除指定账号的生图冷却（等待释放）状态。
+
+        只清内存态冷却字段（冷却截止时间/阶梯/原因/连续超时计数），不动账号
+        status 与 quota；解除后账号立刻重新参与选号。
+        """
+        targets = [str(t or "").strip() for t in (access_tokens or []) if str(t or "").strip()]
+        if not targets:
+            return {"cleared": 0}
+        cleared_tokens: list[str] = []
+        with self._image_slot_condition:
+            for raw in targets:
+                token = self._resolve_access_token_locked(raw)
+                if token not in self._accounts:
+                    continue
+                had = (
+                    token in self._image_cooldown_until
+                    or token in self._image_cooldown_streak
+                    or token in self._image_cooldown_meta
+                    or token in self._image_timeout_streak
+                )
+                self._image_cooldown_until.pop(token, None)
+                self._image_cooldown_streak.pop(token, None)
+                self._image_cooldown_meta.pop(token, None)
+                self._image_timeout_streak.pop(token, None)
+                if had:
+                    cleared_tokens.append(token)
+            if cleared_tokens:
+                self._image_slot_condition.notify_all()
+        for token in cleared_tokens:
+            account = self.get_account(token) or {}
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                "手动解除生图冷却",
+                {
+                    "token": anonymize_token(token),
+                    "email": str(account.get("email") or ""),
+                },
+            )
+        return {"cleared": len(cleared_tokens)}
 
     def record_image_limit_cooldown(
         self,

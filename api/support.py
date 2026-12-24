@@ -52,7 +52,13 @@ def resolve_image_base_url(request: Request) -> str:
 
 def raise_image_quota_error(exc: Exception) -> None:
     message = str(exc)
-    if "no available image quota" in message.lower():
+    lower = message.lower()
+    if "temporarily busy" in lower or "image_pool_busy" in lower:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "image quota is temporarily busy, please retry later"},
+        ) from exc
+    if "no available image quota" in lower:
         raise HTTPException(status_code=429, detail={"error": "no available image quota"}) from exc
     raise HTTPException(status_code=502, detail={"error": message}) from exc
 

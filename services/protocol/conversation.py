@@ -14,7 +14,7 @@ from typing import Any, Iterable, Iterator
 import tiktoken
 from PIL import Image
 
-from services.account_service import account_service
+from services.account_service import ImagePoolBusyError, account_service
 from services.config import config
 from services.image_error_classify import classify_assistant_no_image_text
 from services.image_storage_service import image_storage_service
@@ -2270,6 +2270,16 @@ def _generate_single_image(
                 tried_tokens.clear()
                 token = account_service.get_available_access_token(**pick_kwargs)
         except RuntimeError as exc:
+            if isinstance(exc, ImagePoolBusyError):
+                # 号池里还有账号但当前全在冷却/在途占满 —— 暂时繁忙，503 可重试，
+                # 不能当成 429 insufficient_quota（下游会直接停止调用）。
+                raise ImageGenerationError(
+                    str(exc) or "image quota is temporarily busy, please retry later",
+                    status_code=503,
+                    error_type="server_error",
+                    code="image_pool_busy",
+                    account_email=account_email,
+                ) from exc
             raise ImageGenerationError(str(exc) or "image generation failed", account_email=account_email) from exc
         queue_wait_ms = round(max(0.0, time.time() - queue_started) * 1000, 1)
 
@@ -2755,7 +2765,17 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
     if not emitted:
         if not last_error:
             last_error = "no account in the pool could generate images — check account quota and rate-limit status"
-        wrapped = ImageGenerationError(image_stream_error_message(last_error), conversation_id="")
+        # 并行多图全部失败时：保留 503「暂时繁忙」的状态码/错误码，避免被降级成 502
+        if isinstance(last_exc, ImageGenerationError) and getattr(last_exc, "code", "") == "image_pool_busy":
+            wrapped = ImageGenerationError(
+                image_stream_error_message(last_error),
+                status_code=503,
+                error_type="server_error",
+                code="image_pool_busy",
+                conversation_id="",
+            )
+        else:
+            wrapped = ImageGenerationError(image_stream_error_message(last_error), conversation_id="")
         if last_exc is not None:
             diag = resolve_timeout_diagnostics(last_exc)
             summary = resolve_timeout_summary(last_exc)
