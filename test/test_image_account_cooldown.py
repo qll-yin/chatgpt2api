@@ -341,6 +341,56 @@ class AssistantTextIntegrationTests(unittest.TestCase):
         self.assertTrue(second_call.args[1])
         calibrate.assert_called_once_with("token-1")
 
+    def test_quota_text_retries_exhausted_returns_503_busy_with_diagnostics(self):
+        """连续多个账号返回额度不足文本时，返回 503 busy 而不是 429 no available quota。"""
+        backend = mock.Mock()
+
+        def fake_stream(b, _request, _index=1, _total=1):
+            b.image_stream_decision = {
+                "kind": "quota", "cooldown_secs": 0.0, "reason": "生图额度不足",
+            }
+            yield ImageOutput(
+                kind="message", model="gpt-image-2", index=1, total=1,
+                text="已达到图像生成上限", conversation_id=f"conv-{id(b)}",
+            )
+
+        pool_diag = {
+            "total_accounts": 42, "status_counts": {"正常": 42},
+            "normal_quota_positive": 40, "normal_zero_quota": 2,
+            "cooling_accounts": 2, "matching_filter_accounts": 40,
+            "plan_type": "", "source_type": "", "plan_types": [],
+        }
+        tokens = [f"token-{i}" for i in range(1, 7)]
+        with (
+            mock.patch.dict(config.data, {"image_poll_timeout_secs": 30}),
+            mock.patch(
+                "services.protocol.conversation.account_service.get_available_access_token",
+                side_effect=tokens,
+            ) as pick,
+            mock.patch(
+                "services.protocol.conversation.account_service.get_account",
+                side_effect=lambda t: {"email": f"{t}@x.com"},
+            ),
+            mock.patch("services.protocol.conversation.account_service.mark_image_result"),
+            mock.patch("services.protocol.conversation._schedule_quota_calibration"),
+            mock.patch(
+                "services.protocol.conversation.account_service.image_pool_diagnostics",
+                return_value=pool_diag,
+            ),
+            mock.patch("services.protocol.conversation.OpenAIBackendAPI", return_value=backend),
+            mock.patch("services.protocol.conversation.stream_image_outputs", side_effect=fake_stream),
+        ):
+            with self.assertRaises(ImageGenerationError) as ctx:
+                _generate_single_image(
+                    ConversationRequest(prompt="draw", model="gpt-image-2", n=1), 1, 1
+                )
+
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(ctx.exception.code, "image_pool_busy")
+        self.assertIn("temporarily busy", str(ctx.exception))
+        self.assertEqual(pick.call_count, 6)  # 最多尝试 MAX_LIMIT_RETRIES(5) + 最后一次
+        self.assertEqual(getattr(ctx.exception, "pool_diagnostics", None), pool_diag)
+
     def test_content_policy_text_does_not_cool_or_count_fail(self):
         backend = mock.Mock()
 

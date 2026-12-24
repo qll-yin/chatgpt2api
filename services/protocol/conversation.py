@@ -2210,6 +2210,8 @@ def _generate_single_image(
     limit_retry_count = 0
     # 本次请求已经用过的账号（超出额度的、或超时后换号重试时避开它们）
     tried_tokens: set[str] = set()
+    # 当前请求的 plan/source 过滤条件（选号时写入，失败诊断用）
+    pick_kwargs: dict[str, Any] = {}
     account_email = ""
     # 动图是逐帧生成，沿用静态图的 120 秒会在最后一帧前被掐断。
     image_timeout_secs = float(config.image_poll_timeout_secs)
@@ -2456,14 +2458,40 @@ def _generate_single_image(
                     "conversation_id": exc.conversation_id,
                 })
                 continue
-            raise ImageGenerationError(
-                "no available image quota" if exc.kind == "quota" else "rate limit exceeded",
-                status_code=429,
-                error_type="insufficient_quota" if exc.kind == "quota" else "rate_limit_error",
-                code="insufficient_quota" if exc.kind == "quota" else "rate_limit_exceeded",
+            # ⚠️ 这里不能返回 429 insufficient_quota / "no available image quota"：
+            #    这次只是连着几个账号返回了额度/限流文本（已逐个冷却），池里还有
+            #    其它账号；返回 429 会让下游把它当额度永久耗尽直接停止调用。
+            #    统一按「暂时没空槽位」返回 503 可重试，并附池状态快照便于排查。
+            try:
+                pool_diag = account_service.image_pool_diagnostics(
+                    plan_type=pick_kwargs.get("plan_type"),
+                    source_type=pick_kwargs.get("source_type"),
+                    plan_types=pick_kwargs.get("plan_types"),
+                )
+            except Exception:
+                pool_diag = {}
+            logger.warning({
+                "event": "image_limit_retries_exhausted",
+                "model": request.model,
+                "index": index,
+                "kind": exc.kind,
+                "retry_count": limit_retry_count,
+                "account_email": account_email,
+                **pool_diag,
+            })
+            busy_exc = ImageGenerationError(
+                "image quota is temporarily busy, please retry later",
+                status_code=503,
+                error_type="server_error",
+                code="image_pool_busy",
                 account_email=account_email,
                 conversation_id=exc.conversation_id,
-            ) from exc
+            )
+            try:
+                setattr(busy_exc, "pool_diagnostics", pool_diag)
+            except Exception:
+                pass
+            raise busy_exc from exc
         except ImagePollTimeoutError as exc:
             account_service.mark_image_result(token, False, attempt_started=attempt_started_mono)
             account_service.record_image_timeout(

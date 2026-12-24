@@ -1217,6 +1217,16 @@ class AccountService:
             "plan_types": sorted(str(item or "") for item in (plan_types or ())),
         }
 
+    def image_pool_diagnostics(
+            self,
+            plan_type: str | None = None,
+            source_type: str | None = None,
+            plan_types: set[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """对外暴露的池状态快照（线程安全）。"""
+        with self._lock:
+            return self._image_pool_diagnostics_locked(plan_type, source_type, plan_types)
+
     @staticmethod
     def _no_image_quota_error(
             plan_type: str | None = None,

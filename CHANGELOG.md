@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.11.21 - 2026-12-24
+
++ [修复] **429 `no available image quota` 的第三个来源**：`_generate_single_image` 在连续多个账号返回「额度不足」无图文本（`ImageAssistantTextError`，最多重试 5 个账号）后，直接抛 `ImageGenerationError("no available image quota", 429, insufficient_quota)` —— 不经过选号失败逻辑，所以不会带 `pool_diagnostics`，且池里还有几十个正常账号时也会偶发。现在该分支改为返回 `503 image_pool_busy`（message `image quota is temporarily busy, please retry later`，可重试），写服务端日志 `image_limit_retries_exhausted`，并把 `pool_diagnostics` 挂到异常上（进入调用失败详情）。
++ [优化] `AccountService.image_pool_diagnostics()` 对外暴露，供生图链路附池状态快照。
++ [测试] 新增「连续账号额度不足文本重试耗尽 → 503 busy + pool_diagnostics」用例；相关 56 例通过，tsc 通过。
+
 ## 1.11.20 - 2026-12-24
 
 + [修复] **号池管理筛选「冷却等待释放」后单条删除，剩余冷却账号会从列表消失**：`delete_accounts` / `_add_account_payloads` 返回的 `items` 是 `_accounts` 原始副本，不含内存态 `image_cooldown_*` / `image_inflight` 字段；前端 `setAccounts(data.items)` 覆盖后所有账号的冷却字段变空，冷却筛选自然就空了。现在两个接口都返回 `list_accounts()`（带内存态字段）。
