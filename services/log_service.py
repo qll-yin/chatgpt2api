@@ -313,20 +313,23 @@ def resolve_exception_email(exc: object) -> str:
 
 
 def timeout_detail_extra(exc: object) -> dict[str, object]:
-    """从异常链里取超时诊断，供调用日志详情展示（无则返回空 dict）。"""
+    """从异常里取诊断信息（超时诊断 + 号池无可用额度快照），供调用日志详情展示。"""
     try:
+        extra: dict[str, object] = {}
         from services.protocol.conversation import (
             resolve_timeout_diagnostics,
             resolve_timeout_summary,
         )
 
         diag = resolve_timeout_diagnostics(exc)
-        if not diag:
-            return {}
-        extra: dict[str, object] = {"timeout_diagnostics": diag}
-        summary = resolve_timeout_summary(exc)
-        if summary:
-            extra["timeout_summary"] = summary
+        if diag:
+            extra["timeout_diagnostics"] = diag
+            summary = resolve_timeout_summary(exc)
+            if summary:
+                extra["timeout_summary"] = summary
+        pool_diag = getattr(exc, "pool_diagnostics", None)
+        if isinstance(pool_diag, dict) and pool_diag:
+            extra["pool_diagnostics"] = pool_diag
         return extra
     except Exception:
         return {}

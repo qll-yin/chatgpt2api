@@ -1174,6 +1174,49 @@ class AccountService:
             if token not in excluded and self._image_token_has_slot(token, max_concurrency, now)
         ]
 
+    def _image_pool_diagnostics_locked(
+            self,
+            plan_type: str | None = None,
+            source_type: str | None = None,
+            plan_types: set[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """池状态快照（诊断 no available image quota 用；调用方必须已持锁）。"""
+        now = time.monotonic()
+        status_counts: dict[str, int] = {}
+        normal_quota_positive = 0
+        normal_zero_quota = 0
+        cooling = 0
+        matching = 0
+        for item in self._accounts.values():
+            status = str(item.get("status") or "")
+            status_counts[status] = status_counts.get(status, 0) + 1
+            quota = max(0, int(item.get("quota") or 0))
+            if status == "正常":
+                if quota > 0:
+                    normal_quota_positive += 1
+                    if (
+                        self._account_matches_plan_type(item, plan_type)
+                        and self._account_matches_any_plan_type(item, plan_types)
+                        and self._account_matches_source_type(item, source_type)
+                    ):
+                        matching += 1
+                else:
+                    normal_zero_quota += 1
+            token = str(item.get("access_token") or "")
+            if token and float(self._image_cooldown_until.get(token, 0.0)) > now:
+                cooling += 1
+        return {
+            "total_accounts": len(self._accounts),
+            "status_counts": status_counts,
+            "normal_quota_positive": normal_quota_positive,
+            "normal_zero_quota": normal_zero_quota,
+            "cooling_accounts": cooling,
+            "matching_filter_accounts": matching,
+            "plan_type": str(plan_type or ""),
+            "source_type": str(source_type or ""),
+            "plan_types": sorted(str(item or "") for item in (plan_types or ())),
+        }
+
     @staticmethod
     def _no_image_quota_error(
             plan_type: str | None = None,
@@ -1220,7 +1263,11 @@ class AccountService:
                 tokens = self._image_ready_tokens(plan_type, source_type, plan_types)
                 if not tokens:
                     # 池子里根本没有（可用的）账号 —— 等也没用，直接判没额度
-                    raise self._no_image_quota_error(plan_type, source_type)
+                    err = self._no_image_quota_error(plan_type, source_type)
+                    err.pool_diagnostics = self._image_pool_diagnostics_locked(
+                        plan_type, source_type, plan_types
+                    )
+                    raise err
                 now = time.monotonic()
                 start = self._index
                 has_eligible = False
@@ -1295,10 +1342,15 @@ class AccountService:
             ):
                 return str(account.get("access_token") or access_token)
             self.release_image_slot(access_token)
-        raise RuntimeError(
+        err = RuntimeError(
             f"no available {plan_type or source_type or ''} image quota (tried {len(attempted_tokens)} tokens)".replace("  ", " ").strip()
             if plan_type or source_type else f"no available image quota (tried {len(attempted_tokens)} tokens)"
         )
+        with self._image_slot_condition:
+            err.pool_diagnostics = self._image_pool_diagnostics_locked(
+                plan_type, source_type, plan_types
+            )
+        raise err
 
     def get_text_access_token(self, excluded_tokens: set[str] | None = None) -> str:
         excluded = set(excluded_tokens or set())
@@ -1506,10 +1558,12 @@ class AccountService:
                 if account is not None:
                     self._accounts[access_token] = account
             self._save_accounts()
-            items = [dict(item) for item in self._accounts.values()]
             log_service.add(LOG_TYPE_ACCOUNT, f"新增 {added} 个账号，跳过 {skipped} 个",
                             {"added": added, "skipped": skipped})
-        return {"added": added, "skipped": skipped, "items": items}
+        # ⚠️ 返回带 image_inflight / 冷却字段的账号列表（list_accounts），
+        #    不能直接返回 self._accounts 原始副本 —— 否则前端 setAccounts 后
+        #    冷却字段丢失，筛选「冷却等待释放」会突然变空。
+        return {"added": added, "skipped": skipped, "items": self.list_accounts()}
 
     def delete_accounts(self, tokens: list[str]) -> dict:
         target_set = set(token for token in tokens if token)
@@ -1544,7 +1598,9 @@ class AccountService:
                     self._index = 0
                 self._save_accounts()
                 log_service.add(LOG_TYPE_ACCOUNT, f"删除 {removed} 个账号", {"removed": removed})
-            items = [dict(item) for item in self._accounts.values()]
+        # 锁外取带内存态的账号列表（含 image_inflight / 冷却字段），
+        # 否则前端删除后 setAccounts 会把剩余账号的冷却展示字段冲掉。
+        items = self.list_accounts()
         # 锁外做数据库写（释放绑定名额），避免持锁做 I/O
         _release_bind_proxies(freed_proxies)
         return {"removed": removed, "items": items}

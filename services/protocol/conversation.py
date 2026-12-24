@@ -2280,7 +2280,23 @@ def _generate_single_image(
                     code="image_pool_busy",
                     account_email=account_email,
                 ) from exc
-            raise ImageGenerationError(str(exc) or "image generation failed", account_email=account_email) from exc
+            pool_diag = getattr(exc, "pool_diagnostics", None)
+            if isinstance(pool_diag, dict):
+                logger.warning({
+                    "event": "image_no_available_quota",
+                    "model": request.model,
+                    "index": index,
+                    **pool_diag,
+                })
+            wrapped = ImageGenerationError(
+                str(exc) or "image generation failed", account_email=account_email
+            )
+            if isinstance(pool_diag, dict):
+                try:
+                    setattr(wrapped, "pool_diagnostics", pool_diag)
+                except Exception:
+                    pass
+            raise wrapped from exc
         queue_wait_ms = round(max(0.0, time.time() - queue_started) * 1000, 1)
 
         # 记住试过的号：超时/失败后重试时避开它（否则会反复挑回同一个号，
@@ -2789,6 +2805,12 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
             conv_id = str(getattr(last_exc, "conversation_id", "") or "").strip()
             if conv_id:
                 wrapped.conversation_id = conv_id
+            pool_diag = getattr(last_exc, "pool_diagnostics", None)
+            if isinstance(pool_diag, dict) and pool_diag:
+                try:
+                    setattr(wrapped, "pool_diagnostics", pool_diag)
+                except Exception:
+                    pass
         raise wrapped
 
 

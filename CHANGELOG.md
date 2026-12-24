@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.11.20 - 2026-12-24
+
++ [修复] **号池管理筛选「冷却等待释放」后单条删除，剩余冷却账号会从列表消失**：`delete_accounts` / `_add_account_payloads` 返回的 `items` 是 `_accounts` 原始副本，不含内存态 `image_cooldown_*` / `image_inflight` 字段；前端 `setAccounts(data.items)` 覆盖后所有账号的冷却字段变空，冷却筛选自然就空了。现在两个接口都返回 `list_accounts()`（带内存态字段）。
++ [新增] **`no available image quota` 池状态诊断**：抛错异常附带 `pool_diagnostics`（总账号、状态分布、`normal_quota_positive`、`normal_zero_quota`、`cooling_accounts`、`matching_filter_accounts`、`plan_type` / `source_type` / `plan_types`），写服务端日志 `image_no_available_quota`，并随调用失败详情保存为 `pool_diagnostics`（含图片任务日志）。可快速区分：真的没额度、正常但 quota=0、冷却中、还是模型 plan/source 过滤后没有可用账号（如 codex 模型只匹配 codex 来源的 Plus/Team/Pro 号）。
++ [优化] 账号页顶部「正常账户」改名「正常状态」并加悬浮说明（按状态统计，包含冷却中/零额度账号）；查看真正可生图数量用「可用情况 → 可生图」筛选。
++ [测试] 新增删除/导入返回保留冷却字段、无可用额度诊断（零额度、plan/source 过滤不匹配）用例；相关 66 例通过，tsc 通过。
+
 ## 1.11.19 - 2026-12-24
 
 + [修复] **冷却阶梯计数按错误类型隔离**：`_image_cooldown_streak` 原先由 quota / rate_limit / timeout 共用，导致「配额冷却（15 分钟）到期后再遇限流」直接套用限流第二档（6 分钟）、配额也会被其他类型顶到更高档。现在切换冷却类型时从第一档重新累计。

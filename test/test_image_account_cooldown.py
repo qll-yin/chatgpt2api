@@ -182,6 +182,63 @@ class AccountCooldownTests(unittest.TestCase):
         # 重复解除返回 0
         self.assertEqual(service.clear_image_cooldown(["token-1"])["cleared"], 0)
 
+    def test_delete_and_add_return_items_keep_cooldown_fields(self):
+        """删除/导入接口返回的 items 必须带内存态冷却字段（否则前端筛选会瞬间变空）。"""
+        service = self._service([
+            {"access_token": "token-1", "type": "Plus", "status": "正常", "quota": 5},
+            {"access_token": "token-2", "type": "Plus", "status": "正常", "quota": 5},
+        ])
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0):
+            service.mark_image_result(
+                "token-2", False, kind="quota", reason="生图额度不足", attempt_started=999.0
+            )
+        with mock.patch("services.account_service.time.monotonic", return_value=1060.0):
+            deleted = service.delete_accounts(["token-1"])
+            remaining = next(
+                item for item in deleted["items"] if item["access_token"] == "token-2"
+            )
+            self.assertEqual(remaining["image_cooldown_remaining_secs"], 840)
+            self.assertEqual(remaining["image_cooldown_kind"], "quota")
+
+            added = service.add_accounts(["token-3"])
+            still_cooling = next(
+                item for item in added["items"] if item["access_token"] == "token-2"
+            )
+            self.assertEqual(still_cooling["image_cooldown_remaining_secs"], 840)
+            self.assertEqual(still_cooling["image_cooldown_reason"], "生图额度不足")
+
+    def test_no_available_quota_attaches_pool_diagnostics(self):
+        """池里没有正常且 quota>0 的账号时，异常上要带池状态快照（便于日志定位）。"""
+        service = self._service([
+            {"access_token": "token-1", "type": "free", "status": "正常", "quota": 0},
+        ])
+        with mock.patch.dict(config.data, {"image_quota_wait_secs": 0}):
+            with self.assertRaises(RuntimeError) as ctx:
+                service.get_available_access_token(plan_type="plus")
+        diag = getattr(ctx.exception, "pool_diagnostics", None)
+        self.assertIsInstance(diag, dict)
+        self.assertEqual(diag["normal_zero_quota"], 1)
+        self.assertEqual(diag["normal_quota_positive"], 0)
+        self.assertEqual(diag["matching_filter_accounts"], 0)
+        self.assertEqual(diag["plan_type"], "plus")
+
+    def test_no_available_quota_diagnostics_shows_filter_mismatch(self):
+        """有额度账号但 plan/source 过滤后为 0 时，快照要能看出来。"""
+        service = self._service([
+            {"access_token": "token-1", "type": "free", "status": "正常", "quota": 5,
+             "source_type": "register"},
+        ])
+        with mock.patch.dict(config.data, {"image_quota_wait_secs": 0}):
+            with self.assertRaises(RuntimeError) as ctx:
+                service.get_available_access_token(
+                    plan_types=("plus", "team", "pro"), source_type="codex"
+                )
+        diag = getattr(ctx.exception, "pool_diagnostics", None)
+        self.assertEqual(diag["normal_quota_positive"], 1)
+        self.assertEqual(diag["matching_filter_accounts"], 0)
+        self.assertEqual(diag["source_type"], "codex")
+        self.assertEqual(diag["plan_types"], ["plus", "pro", "team"])
+
     def test_empty_pool_still_returns_no_available_quota(self):
         service = self._service([
             {"access_token": "token-1", "type": "Plus", "status": "正常", "quota": 0},

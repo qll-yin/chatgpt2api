@@ -109,7 +109,7 @@ const statusMeta: Record<
 
 const metricCards = [
   { key: "total", label: "账户总数", color: "text-stone-900", icon: UserRound },
-  { key: "active", label: "正常账户", color: "text-emerald-600", icon: CheckCircle2 },
+  { key: "active", label: "正常状态", color: "text-emerald-600", icon: CheckCircle2 },
   { key: "cooling", label: "冷却等待释放", color: "text-amber-600", icon: Clock },
   { key: "limited", label: "限流账户", color: "text-orange-500", icon: CircleAlert },
   { key: "abnormal", label: "异常账户", color: "text-rose-500", icon: CircleOff },
@@ -1102,7 +1102,18 @@ function AccountsPageContent() {
               <Card key={item.key} className="rounded-2xl border-white/80 bg-white/90 shadow-sm">
                 <CardContent className="p-4">
                   <div className="mb-4 flex items-start justify-between">
-                    <span className="text-xs font-medium text-stone-400">{item.label}</span>
+                    <span
+                      className="text-xs font-medium text-stone-400"
+                      title={
+                        item.key === "active"
+                          ? "按账号状态统计，包含冷却中和额度为 0 的账号；真正可生图的数量请用「可用情况 → 可生图」筛选查看"
+                          : item.key === "quota"
+                            ? "只统计状态正常、有额度且不在冷却中的账号（选号会跳过冷却中的号）"
+                            : undefined
+                      }
+                    >
+                      {item.label}
+                    </span>
                     <Icon className="size-4 text-stone-400" />
                   </div>
                   <div className={cn("text-[1.75rem] font-semibold tracking-tight", item.color)}>
