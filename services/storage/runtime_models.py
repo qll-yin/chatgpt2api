@@ -79,6 +79,8 @@ class ImageTaskModel(RuntimeBase):
     progress = Column(String(64), nullable=True)
     error = Column(Text, nullable=True)
     conversation_id = Column(String(191), nullable=True)
+    # 生成该会话的账号邮箱：超时续轮询（resume-poll）要用同账号 token/代理去查上游会话
+    account_email = Column(String(255), nullable=True)
 
     # 变长 JSON：生成结果数组 / token 用量
     data_json = Column(JSON_TEXT, nullable=True)

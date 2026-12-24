@@ -16,7 +16,10 @@ from PIL import Image
 
 from services.account_service import ImagePoolBusyError, account_service
 from services.config import config
-from services.image_error_classify import classify_assistant_no_image_text
+from services.image_error_classify import (
+    classify_assistant_no_image_text,
+    classify_upload_limit_error,
+)
 from services.image_storage_service import image_storage_service
 from services.openai_backend_api import (
     ImageContentPolicyError,
@@ -2201,6 +2204,8 @@ def _generate_single_image(
     MAX_CONCURRENCY_RETRIES = 3
     # 上游无图文本明确是额度/限流时，最多换几个账号快速重试
     MAX_LIMIT_RETRIES = 5
+    # 带参考图上传文件 429（上传冷却）时，最多换几个账号快速重试
+    MAX_UPLOAD_RETRIES = 5
 
     text_reply_retry_count = 0
     tls_retry_count = 0
@@ -2208,6 +2213,10 @@ def _generate_single_image(
     poll_timeout_retry_count = 0
     concurrency_retry_count = 0
     limit_retry_count = 0
+    upload_retry_count = 0
+    # codex 链路把参考图内联成 data URL 发到 /backend-api/codex/responses，不经过
+    # /backend-api/files 上传，因此不能用「上传冷却」过滤/回写这类请求的账号。
+    need_upload = bool(request.images) and not is_codex_image_model(request.model)
     # 本次请求已经用过的账号（超出额度的、或超时后换号重试时避开它们）
     tried_tokens: set[str] = set()
     # 当前请求的 plan/source 过滤条件（选号时写入，失败诊断用）
@@ -2257,17 +2266,23 @@ def _generate_single_image(
                 "plan_type": plan_type,
                 "source_type": "codex" if codex_model else None,
                 "plan_types": ("plus", "team", "pro") if codex_model and not plan_type else None,
+                "need_upload": need_upload,
             }
             try:
                 token = account_service.get_available_access_token(
                     excluded_tokens=set(tried_tokens),
                     **pick_kwargs,
                 )
-            except RuntimeError:
+            except RuntimeError as exc:
                 # ⚠️ 排除到「一个号都不剩」时（池里只有一两个号），不能当成
                 #    「没额度」报给用户 —— 宁可重试刚超时那个号。
-                #    清空排除再取一次；还是拿不到才是真的没号/没额度。
+                #    但池里所有候选都在冷却/满载时，清空排除再取只会白等满
+                #    image_quota_wait_secs 才报 busy，这里先快速判断有没有空槽。
                 if not tried_tokens:
+                    raise
+                if isinstance(exc, ImagePoolBusyError) and not account_service.has_free_image_slot(
+                    **pick_kwargs
+                ):
                     raise
                 tried_tokens.clear()
                 token = account_service.get_available_access_token(**pick_kwargs)
@@ -2275,13 +2290,20 @@ def _generate_single_image(
             if isinstance(exc, ImagePoolBusyError):
                 # 号池里还有账号但当前全在冷却/在途占满 —— 暂时繁忙，503 可重试，
                 # 不能当成 429 insufficient_quota（下游会直接停止调用）。
-                raise ImageGenerationError(
+                busy_wrapped = ImageGenerationError(
                     str(exc) or "image quota is temporarily busy, please retry later",
                     status_code=503,
                     error_type="server_error",
                     code="image_pool_busy",
                     account_email=account_email,
-                ) from exc
+                )
+                busy_diag = getattr(exc, "pool_diagnostics", None)
+                if isinstance(busy_diag, dict) and busy_diag:
+                    try:
+                        setattr(busy_wrapped, "pool_diagnostics", busy_diag)
+                    except Exception:
+                        pass
+                raise busy_wrapped from exc
             pool_diag = getattr(exc, "pool_diagnostics", None)
             if isinstance(pool_diag, dict):
                 logger.warning({
@@ -2388,7 +2410,9 @@ def _generate_single_image(
                         conversation_id=conv_id,
                     )
                 return outputs
-            account_service.mark_image_result(token, True, attempt_started=attempt_started_mono)
+            account_service.mark_image_result(
+                token, True, attempt_started=attempt_started_mono, used_upload=need_upload
+            )
             return outputs
         except ImageAssistantTextError as exc:
             # 上游 SSE 只返回了可归类的无图文本：
@@ -2468,6 +2492,7 @@ def _generate_single_image(
                     plan_type=pick_kwargs.get("plan_type"),
                     source_type=pick_kwargs.get("source_type"),
                     plan_types=pick_kwargs.get("plan_types"),
+                    need_upload=need_upload,
                 )
             except Exception:
                 pool_diag = {}
@@ -2511,26 +2536,25 @@ def _generate_single_image(
             if conv_id:
                 attempt_diag["conversation_id"] = conv_id
             diag_attempts.append(attempt_diag)
-            # 轮询超时：换账号重试
-            if not emitted_for_token:
-                poll_timeout_retry_count += 1
-                if poll_timeout_retry_count <= MAX_POLL_TIMEOUT_RETRIES and request_deadline > time.monotonic():
-                    logger.warning({
-                        "event": "image_poll_timeout_retry",
-                        "request_token": token,
-                        "account_email": account_email,
-                        "retry_count": poll_timeout_retry_count,
-                        "index": index,
-                        "error": str(exc)[:200],
-                    })
-                    continue
+            # 轮询超时：换账号重试（本轮已产出的 progress 会随重试丢弃，不会发给客户端）
+            poll_timeout_retry_count += 1
+            if poll_timeout_retry_count <= MAX_POLL_TIMEOUT_RETRIES and request_deadline > time.monotonic():
                 logger.warning({
-                    "event": "image_poll_timeout_exhausted_retries",
+                    "event": "image_poll_timeout_retry",
                     "request_token": token,
                     "account_email": account_email,
                     "retry_count": poll_timeout_retry_count,
                     "index": index,
+                    "error": str(exc)[:200],
                 })
+                continue
+            logger.warning({
+                "event": "image_poll_timeout_exhausted_retries",
+                "request_token": token,
+                "account_email": account_email,
+                "retry_count": poll_timeout_retry_count,
+                "index": index,
+            })
             _emit_timeout_diagnostics(
                 exc,
                 request=request,
@@ -2573,7 +2597,7 @@ def _generate_single_image(
                 exc.account_email = account_email
             error_text = str(exc)
             # 如果是模型返回文本而非图片，尝试换账号重试
-            if is_model_text_reply_instead_of_image(error_text) and not emitted_for_token:
+            if is_model_text_reply_instead_of_image(error_text):
                 text_reply_retry_count += 1
                 if text_reply_retry_count <= MAX_TEXT_REPLY_RETRIES:
                     logger.warning({
@@ -2610,6 +2634,74 @@ def _generate_single_image(
             })
             raise
         except Exception as exc:
+            # 带参考图上传文件时的 429 单独走「上传冷却」，不能和生图对话限流混在一起：
+            # 上传被限流的号纯文生图仍可用，下一次 edit 请求才会跳过它。
+            upload_decision = classify_upload_limit_error(exc)
+            if upload_decision.matched:
+                # 上传保护限流不是生成失败：不计 fail（否则 fail_guard 会把仍能
+                # 文生图的好号累计标成「异常」）。
+                account_service.mark_image_result(
+                    token, False, count_fail=False, attempt_started=attempt_started_mono
+                )
+                applied = account_service.record_upload_cooldown(
+                    token,
+                    cooldown_secs=upload_decision.cooldown_secs,
+                    reason=upload_decision.reason,
+                    attempt_started=attempt_started,
+                )
+                last_error = str(exc)
+                attempt_diag["outcome"] = "upload_limit"
+                attempt_diag["elapsed_ms"] = round(max(0.0, time.time() - attempt_started) * 1000, 1)
+                attempt_diag["error"] = last_error[:300]
+                diag_attempts.append(attempt_diag)
+                logger.warning({
+                    "event": "image_upload_limit_cooldown",
+                    "request_token": token,
+                    "account_email": account_email,
+                    "index": index,
+                    "cooldown_secs": round(applied, 1),
+                    "error": last_error[:300],
+                })
+                upload_retry_count += 1
+                try:
+                    pool_diag = account_service.image_pool_diagnostics(**pick_kwargs)
+                except Exception:
+                    pool_diag = {}
+                if (
+                    upload_retry_count <= MAX_UPLOAD_RETRIES
+                    and request_deadline > time.monotonic()
+                    and account_service.has_free_image_slot(**pick_kwargs)
+                ):
+                    logger.warning({
+                        "event": "image_upload_limit_retry",
+                        "request_token": token,
+                        "account_email": account_email,
+                        "index": index,
+                        "retry_count": upload_retry_count,
+                        "error": last_error[:300],
+                    })
+                    continue
+                logger.warning({
+                    "event": "image_upload_limit_retries_exhausted",
+                    "model": request.model,
+                    "index": index,
+                    "retry_count": upload_retry_count,
+                    "account_email": account_email,
+                    **pool_diag,
+                })
+                busy_exc = ImageGenerationError(
+                    "image quota is temporarily busy, please retry later",
+                    status_code=503,
+                    error_type="server_error",
+                    code="image_pool_busy",
+                    account_email=account_email,
+                )
+                if isinstance(pool_diag, dict) and pool_diag:
+                    try:
+                        setattr(busy_exc, "pool_diagnostics", pool_diag)
+                    except Exception:
+                        pass
+                raise busy_exc from exc
             cooldown_secs = float(config.image_timeout_retry_secs) if (
                 isinstance(exc, ImageStreamHardTimeoutError) or is_image_concurrency_error(exc)
             ) else 0.0
@@ -2635,7 +2727,7 @@ def _generate_single_image(
                 "error": last_error,
                 "index": index,
             })
-            if not emitted_for_token and is_image_concurrency_error(exc):
+            if is_image_concurrency_error(exc):
                 concurrency_retry_count += 1
                 if concurrency_retry_count <= MAX_CONCURRENCY_RETRIES and request_deadline > time.monotonic():
                     wait_secs = min(float(config.image_timeout_retry_secs), 10.0)
@@ -2650,7 +2742,7 @@ def _generate_single_image(
                     })
                     _sleep_until_deadline(request_deadline, wait_secs)
                     continue
-            if not emitted_for_token and (
+            if (
                     is_token_invalid_error(last_error)
                     or (isinstance(exc, UpstreamHTTPError) and exc.status_code == 401)
             ):
@@ -2661,7 +2753,7 @@ def _generate_single_image(
                 account_service.remove_invalid_token(token, "image_stream")
                 continue
             # TLS/SSL 连接错误：自动重试
-            if not emitted_for_token and is_tls_connection_error(last_error):
+            if is_tls_connection_error(last_error):
                 tls_retry_count += 1
                 if tls_retry_count <= MAX_TLS_RETRIES and request_deadline > time.monotonic():
                     wait_secs = min(2.0 * tls_retry_count, 10.0)
@@ -2677,7 +2769,7 @@ def _generate_single_image(
                     _sleep_until_deadline(request_deadline, wait_secs)
                     continue
             # 连接超时错误（curl 28）：同账号短等待重试，不切换账号
-            if not emitted_for_token and is_connection_timeout_error(last_error):
+            if is_connection_timeout_error(last_error):
                 conn_timeout_retry_count += 1
                 if conn_timeout_retry_count <= MAX_CONN_TIMEOUT_RETRIES and request_deadline > time.monotonic():
                     wait_secs = min(3.0 * conn_timeout_retry_count, 9.0)
@@ -2713,6 +2805,53 @@ def _generate_single_image(
                 backend.close()
 
 
+def _wrap_failed_image_error(
+        last_exc: Exception | None,
+        last_error: str = "",
+) -> ImageGenerationError:
+    """多图生成全部失败时汇总成对外异常：保留原状态码/错误码（400/503 等），
+    并带上超时诊断、账号邮箱、conversation_id 与池状态快照。"""
+    if not last_error:
+        last_error = str(last_exc or "") or (
+            "no account in the pool could generate images — check account quota and rate-limit status"
+        )
+    if isinstance(last_exc, ImageGenerationError):
+        status_code = int(getattr(last_exc, "status_code", 502) or 502)
+        error_type = str(getattr(last_exc, "error_type", "") or "server_error")
+        code = getattr(last_exc, "code", None) or "upstream_error"
+        param = getattr(last_exc, "param", None)
+    else:
+        status_code, error_type, code, param = 502, "server_error", "upstream_error", None
+    wrapped = ImageGenerationError(
+        image_stream_error_message(last_error),
+        status_code=status_code,
+        error_type=error_type,
+        code=code,
+        param=param,
+        conversation_id="",
+    )
+    if last_exc is not None:
+        diag = resolve_timeout_diagnostics(last_exc)
+        summary = resolve_timeout_summary(last_exc)
+        if diag:
+            wrapped.timeout_diagnostics = diag
+        if summary:
+            wrapped.timeout_summary = summary
+        email = str(getattr(last_exc, "account_email", "") or "").strip()
+        if email:
+            wrapped.account_email = email
+        conv_id = str(getattr(last_exc, "conversation_id", "") or "").strip()
+        if conv_id:
+            wrapped.conversation_id = conv_id
+        pool_diag = getattr(last_exc, "pool_diagnostics", None)
+        if isinstance(pool_diag, dict) and pool_diag:
+            try:
+                setattr(wrapped, "pool_diagnostics", pool_diag)
+            except Exception:
+                pass
+    return wrapped
+
+
 def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[ImageOutput]:
     """并行生成多张图片，每张图片使用独立线程和账号，互不阻塞。"""
     try:
@@ -2744,10 +2883,32 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
             "n": request.n,
             "model": request.model,
         })
+        # 与并行模式保持一致：单张失败不丢弃其它已成功的图片，全部失败才抛错
+        emitted = False
+        serial_errors: list[Exception] = []
         for index in range(1, request.n + 1):
-            outputs = _generate_single_image(request, index, request.n)
+            try:
+                outputs = _generate_single_image(request, index, request.n)
+            except Exception as exc:
+                serial_errors.append(exc)
+                logger.warning({
+                    "event": "image_serial_generation_error",
+                    "index": index,
+                    "error": str(exc)[:300],
+                })
+                continue
             for output in outputs:
+                emitted = True
                 yield output
+        if emitted:
+            for exc in serial_errors:
+                logger.warning({
+                    "event": "image_serial_partial_failure",
+                    "error": str(exc)[:200],
+                })
+            return
+        if serial_errors:
+            raise _wrap_failed_image_error(serial_errors[-1])
         return
 
     logger.info({
@@ -2806,41 +2967,9 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
                     "failed_index": index,
                     "error": str(errors[index])[:200],
                 })
+        return
 
-    if not emitted:
-        if not last_error:
-            last_error = "no account in the pool could generate images — check account quota and rate-limit status"
-        # 并行多图全部失败时：保留 503「暂时繁忙」的状态码/错误码，避免被降级成 502
-        if isinstance(last_exc, ImageGenerationError) and getattr(last_exc, "code", "") == "image_pool_busy":
-            wrapped = ImageGenerationError(
-                image_stream_error_message(last_error),
-                status_code=503,
-                error_type="server_error",
-                code="image_pool_busy",
-                conversation_id="",
-            )
-        else:
-            wrapped = ImageGenerationError(image_stream_error_message(last_error), conversation_id="")
-        if last_exc is not None:
-            diag = resolve_timeout_diagnostics(last_exc)
-            summary = resolve_timeout_summary(last_exc)
-            if diag:
-                wrapped.timeout_diagnostics = diag
-            if summary:
-                wrapped.timeout_summary = summary
-            email = str(getattr(last_exc, "account_email", "") or "").strip()
-            if email:
-                wrapped.account_email = email
-            conv_id = str(getattr(last_exc, "conversation_id", "") or "").strip()
-            if conv_id:
-                wrapped.conversation_id = conv_id
-            pool_diag = getattr(last_exc, "pool_diagnostics", None)
-            if isinstance(pool_diag, dict) and pool_diag:
-                try:
-                    setattr(wrapped, "pool_diagnostics", pool_diag)
-                except Exception:
-                    pass
-        raise wrapped
+    raise _wrap_failed_image_error(last_exc, last_error)
 
 
 def stream_image_chunks(outputs: Iterable[ImageOutput]) -> Iterator[dict[str, Any]]:

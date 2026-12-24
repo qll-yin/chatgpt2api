@@ -49,6 +49,11 @@ class AccountColumnTests(unittest.TestCase):
                 "restore_at": None,
                 "invalid_count": 0,
                 "default_model_slug": "gpt-5",
+                "daily_image_date": "2026-12-24",
+                "daily_image_count": 3,
+                "upload_cooldown_until": 1790000000,
+                "upload_cooldown_streak": 2,
+                "upload_cooldown_reason": "文件上传限流",
                 "limits_progress": [{"feature": "image", "remaining": 10}],
                 "last_refresh_error": None,
             }
@@ -63,6 +68,11 @@ class AccountColumnTests(unittest.TestCase):
         self.assertEqual(row["quota"], 25)
         self.assertEqual(row["fail"], 227)
         self.assertEqual(row["proxy"], "http://p:1")
+        self.assertEqual(row["daily_image_date"], "2026-12-24")
+        self.assertEqual(row["daily_image_count"], 3)
+        self.assertEqual(row["upload_cooldown_until"], 1790000000)
+        self.assertEqual(row["upload_cooldown_streak"], 2)
+        self.assertEqual(row["upload_cooldown_reason"], "文件上传限流")
         self.assertIn("limits_progress", json.loads(row["extra"]))
         # 完整快照仍然写了一份
         self.assertEqual(json.loads(row["data"])["access_token"], "tok-1")
@@ -74,6 +84,8 @@ class AccountColumnTests(unittest.TestCase):
         self.assertEqual(item["quota"], 25)
         self.assertEqual(item["fail"], 227)
         self.assertEqual(item["status"], "正常")
+        self.assertEqual(item["daily_image_count"], 3)
+        self.assertEqual(item["upload_cooldown_until"], 1790000000)
         self.assertEqual(item["limits_progress"], [{"feature": "image", "remaining": 10}])
         self.assertIsNone(item["restore_at"])
 
@@ -214,6 +226,8 @@ class IndexTests(unittest.TestCase):
         )
         names = {item["name"] for item in inspect(backend.engine).get_indexes("accounts")}
         self.assertIn("ix_accounts_status_quota", names)
+        self.assertIn("ix_accounts_status_daily", names)
+        self.assertIn("ix_accounts_status_upload_cooldown", names)
         self.assertIn("ix_accounts_email", names)
         self.assertIn("ix_accounts_status", names)
         self.assertIn("ix_accounts_access_token", names)

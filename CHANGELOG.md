@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.11.24 - 2026-12-24
+
++ [新增] **上传 429 与生图限流分轨冷却**（参考 Go 2.2.1）：带参考图请求在 `/backend-api/files*` 上传返回 429（`upload_protection_limit_exceeded` / `文件上传上限` / `file upload limit` 等）时记独立的「上传冷却」（落库字段 `upload_cooldown_until` / `upload_cooldown_streak` / `upload_cooldown_reason`，阶梯 5→15→30→60 分钟，优先解析文案/结构化重置时间/Retry-After，30 秒~6 小时），不再走短重试或误记为生图限流；上传冷却只影响 `need_upload`（带参考图）选号，纯文生图仍可用该号；上传成功探活到期后清冷；手动解除冷却同时清生图/上传冷却。`_post_image_file_request` 遇到上传保护 429 立即上抛，不再内部重试。
++ [新增] **单号每日生图软上限**：配置项 `image_account_daily_limit`（默认 0 = 不限制，可在系统设置修改）；账号表新增 `daily_image_date`（北京时间自然日）+ `daily_image_count`，仅生图成功时 +1；选号/容量/诊断按当日计数跳过已达上限账号（次日 00:00 自动恢复），不改账号 status/quota，不影响文本对话；号池管理展示每个号今日成功数/上限、达日上限徽章与筛选。
++ [新增] **账号表列与索引优化**：accounts 表新增 `daily_image_date` / `daily_image_count` / `upload_cooldown_until` / `upload_cooldown_streak` / `upload_cooldown_reason` 真列（启动自动补列），新增复合索引 `ix_accounts_status_daily(status, daily_image_date, daily_image_count)` 与 `ix_accounts_status_upload_cooldown(status, upload_cooldown_until)`；`list_accounts` 返回上传冷却剩余/释放时间/原因/连续档位与每日计数/上限/是否受限；`pool_diagnostics` 增加 `upload_cooling_accounts` / `daily_limited_accounts` / `daily_limit` / `need_upload`。
++ [修复] **上传冷却/无图分类边界收紧**：codex 模型带参考图时图片以内联 data URL 发送、不走 `/backend-api/files` 上传，`need_upload` 不再把这些请求算作需要上传（避免误跳过/误清上传冷却）；上传保护 429 不计入账号 `fail`（`count_fail=False`），避免 fail_guard 把仍可文生图的好号标成异常；额度正则收紧，`提示词长度超出了本次生成允许的长度上限` 这类输入校验文案不再误判为 `quota`；下载接口 `/backend-api/files*` 的 429 不再因 body 带 upload 字样被当成上传限流；兼容 blob PUT 的 `image_upload` context。
++ [修复] 无图文本/上传时长解析支持数字前后带 Markdown 粗体标记（如 `**3 分钟**`）。
++ [测试] 新增上传限流分类与冷却阶梯、`need_upload` 分轨选号、上传 429 换号重试/无空槽 503+诊断、每日上限跳过/跨天重置/列表字段、账号表新列与新索引等用例。
+
+## 1.11.23 - 2026-12-24
+
++ [修复] **图片任务「超时续轮询」不可用**：`_run_resume_poll` 调用 `OpenAIBackendAPI(proxy_url=...)`，但构造函数只接受 `access_token`，每次必抛 `TypeError`；且未带账号 token/代理。现在 `image_tasks` 表新增 `account_email` 列（自动补列），任务失败时记录账号邮箱；续轮询用原账号 token（旧任务无邮箱时退回文本号）创建 backend，复用该账号代理；`resume_poll` 返回更新后的 running 任务，去掉重复的 `owner` 赋值。
++ [修复] **`/v1/responses` 流式生图失败时 200 后流中断**：`stream_image_response` 改为先拉取第一个输出再发 `response.created` —— 首包前失败（内容政策 400、池繁忙 503、超时 502）能正常返回 HTTP 错误；已发出 `response.created` 后的失败改为输出 `response.failed` 事件（带 error code/message）；首包前轮询超时统一转为脱敏的 502 `image_timeout`。
++ [修复] **无图文本分类误判**：收紧英文 `you've reached ... limit` 规则，`You've reached your limit for messages. Try again in 5 minutes.` 不再误判为额度不足（现归为 rate_limit）；补充「额度不足/配额不足/达到今日生成上限」等不带「图片/图像」关键词的额度文案，以及「生图过于频繁」「已被限流」等限流文案。
++ [修复] **自动移除限流账号漏释放静态代理绑定名额**：`mark_image_result` / `update_account` 自动移除账号时通过新的 `_drop_account_locked` 清理在途/冷却/校准/别名等内存态，并在锁外调用 `_release_bind_proxies` 归还代理名额。
++ [修复] **多图生成失败状态不一致**：多图全部失败时统一用 `_wrap_failed_image_error` 保留原异常状态码/错误类型/错误码/参数及超时诊断、池状态快照（不再除 busy 外一律降级成 502）；串行模式改为与并行一致，单张失败不丢弃已成功图片，全部失败才抛错。
++ [修复] **SSE 流出 progress 后仍可换号重试**：移除轮询超时、并发限流、token 刷新、TLS/连接超时与文本回复重试条件里的 `not emitted_for_token` —— 每次尝试的输出都缓存在本轮局部列表、重试即丢弃，不会把失败尝试内容发给客户端。
++ [修复] **503 busy 带 `pool_diagnostics`**：选号 busy 异常挂上池状态快照并传递到对外 `ImageGenerationError`；新增 `has_free_image_slot()`，全部候选冷却/满载时直接返回 503，不再白等 `image_quota_wait_secs`（默认 15 秒）。
++ [优化] 批量导入账号时累计总数只写一次文件（原来每新增一个账号写一次）。
++ [测试] 新增：分类变体、busy 诊断、全部冷却不等待、自动移除释放代理、续轮询使用任务账号 token、responses 首包前失败/流中 `response.failed`、多图全部失败保留 400、串行部分成功、progress 后轮询超时换号重试等用例。
+
 ## 1.11.22 - 2026-12-24
 
 + [修复] **额度/限流无图文本带 progress 增量时不再换号重试**：`_generate_single_image` 的额度/限流重试条件带了 `not emitted_visible_text`。上游 SSE 的额度文本会先逐段以 `conversation.delta` 产出带文本的 `progress`，等整段结束归类为 `ImageAssistantTextError` 时该标志已为 True，于是只冷却了第一个账号就放弃重试直接失败（池里 40 多个正常号仍偶发 503 busy / 原 429 `no available image quota`）。实际上每次尝试的 `outputs` 只保存在本轮局部列表里，重试时整份丢弃、不会发给客户端（所有端点都是 `_generate_single_image` 返回后才 yield），不存在重复文本问题。现在去掉该限制，连续遇到额度/限流文本会继续按 `MAX_LIMIT_RETRIES`（5）换号快速重试，5 个账号都失败才返回 503 `image_pool_busy`。

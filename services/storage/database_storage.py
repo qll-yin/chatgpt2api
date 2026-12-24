@@ -4,7 +4,7 @@ import json
 import logging
 from typing import Any
 
-from sqlalchemy import Column, Index, String, Text, create_engine, Integer, text
+from sqlalchemy import BigInteger, Column, Index, String, Text, create_engine, Integer, text
 from sqlalchemy import update as sa_update
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
@@ -34,6 +34,11 @@ _ACCOUNT_COLUMN_FIELDS = (
     "invalid_count",
     "default_model_slug",
     "export_type",
+    "daily_image_date",
+    "daily_image_count",
+    "upload_cooldown_until",
+    "upload_cooldown_streak",
+    "upload_cooldown_reason",
 )
 
 
@@ -70,6 +75,13 @@ class AccountModel(Base):
     invalid_count = Column(Integer, nullable=True)
     default_model_slug = Column(String(128), nullable=True)
     export_type = Column(String(16), nullable=True)
+    # 单号每日生图软上限：北京时间自然日计数（仅成功出图 +1）
+    daily_image_date = Column(String(16), nullable=True)
+    daily_image_count = Column(Integer, nullable=True)
+    # 上传冷却（与生图冷却分轨；独立持久化，epoch 秒）
+    upload_cooldown_until = Column(BigInteger, nullable=True)
+    upload_cooldown_streak = Column(Integer, nullable=True)
+    upload_cooldown_reason = Column(String(255), nullable=True)
 
     # 冷字段（JSON）：limits_progress、last_refresh_error*、last_token_refresh* 等
     extra = Column(Text, nullable=True)
@@ -79,6 +91,10 @@ class AccountModel(Base):
     __table_args__ = (
         # 「还能用的号」是最常见的筛选：状态 + 剩余额度
         Index("ix_accounts_status_quota", "status", "quota"),
+        # 每日生图上限筛选/统计：正常账号按日期 + 当日计数
+        Index("ix_accounts_status_daily", "status", "daily_image_date", "daily_image_count"),
+        # 上传冷却筛选：正常账号按上传冷却截止时间
+        Index("ix_accounts_status_upload_cooldown", "status", "upload_cooldown_until"),
     )
 
 
@@ -182,6 +198,11 @@ class DatabaseStorageBackend(StorageBackend):
             "invalid_count": _int("invalid_count"),
             "default_model_slug": _str("default_model_slug"),
             "export_type": _str("export_type"),
+            "daily_image_date": _str("daily_image_date") or "",
+            "daily_image_count": _int("daily_image_count") or 0,
+            "upload_cooldown_until": _int("upload_cooldown_until") or 0,
+            "upload_cooldown_streak": _int("upload_cooldown_streak") or 0,
+            "upload_cooldown_reason": _str("upload_cooldown_reason"),
             "extra": json.dumps(extra, ensure_ascii=False) if extra else None,
             "data": json.dumps(item, ensure_ascii=False),
         }

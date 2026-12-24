@@ -163,7 +163,7 @@ _TASK_FIELDS = (
     # GIF 输出三件套（output_format / frame_count / frame_duration_ms）
     "output_format", "frame_count", "frame_duration_ms",
     "created_at", "updated_at", "created_ts", "updated_ts",
-    "started_ts", "duration_ms", "progress", "error", "conversation_id",
+    "started_ts", "duration_ms", "progress", "error", "conversation_id", "account_email",
 )
 
 
@@ -222,6 +222,8 @@ def _task_from_row(row) -> dict[str, Any]:
         task["error"] = row.error
     if row.conversation_id:
         task["conversation_id"] = row.conversation_id
+    if row.account_email:
+        task["account_email"] = row.account_email
     data = loads(row.data_json)
     if data is not None:
         task["data"] = data

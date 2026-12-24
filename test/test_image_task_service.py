@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # ⚠️ 必须早于 services.* 的导入：把数据库指向临时库，
 # 否则测试会写进真实的 data/chatgpt2api.db 并互相污染。
@@ -147,6 +148,53 @@ class ImageTaskServiceTests(unittest.TestCase):
 
             self.assertEqual([item["status"] for item in result["items"]], ["error", "error"])
             self.assertTrue(all("已中断" in item.get("error", "") for item in result["items"]))
+
+    def test_resume_poll_uses_task_account_token_and_returns_running_task(self):
+        from services import image_task_service as task_module
+        from services.storage import runtime_store as store
+
+        store.upsert_image_task({
+            "owner_id": "owner-1",
+            "task_id": "timeout-task",
+            "status": "error",
+            "mode": "generate",
+            "model": "gpt-image-2",
+            "conversation_id": "conv-123",
+            "account_email": "a@example.com",
+            "error": "ChatGPT 生图超时（已等待 120 秒）",
+            "created_at": "2026-01-01 00:00:00",
+            "updated_at": "2026-01-01 00:00:00",
+        })
+        backend = mock.Mock()
+        backend._poll_image_results.return_value = (["file-1"], [])
+        backend.resolve_conversation_image_urls.return_value = ["https://files.test/1.png"]
+        backend.download_image_bytes.return_value = [b"img"]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            service = self.make_service(Path(tmp_dir) / "image_tasks.json")
+            with (
+                mock.patch.object(
+                    task_module.account_service,
+                    "get_account_by_email",
+                    return_value={"access_token": "token-abc", "email": "a@example.com"},
+                ) as get_by_email,
+                mock.patch(
+                    "services.openai_backend_api.OpenAIBackendAPI",
+                    return_value=backend,
+                ) as backend_cls,
+                mock.patch(
+                    "services.protocol.conversation.format_image_result",
+                    return_value={"data": [{"url": "http://example.test/resumed.png"}]},
+                ),
+            ):
+                resumed = service.resume_poll(OWNER, "timeout-task", 10.0)
+                task = wait_for_task(service, OWNER, "timeout-task", "success")
+
+        get_by_email.assert_called_once_with("a@example.com")
+        backend_cls.assert_called_once_with(access_token="token-abc")
+        self.assertEqual(resumed["status"], "running")
+        self.assertEqual(task["status"], "success")
+        self.assertEqual(task["data"][0]["url"], "http://example.test/resumed.png")
+        backend.close.assert_called_once()
 
 
 if __name__ == "__main__":

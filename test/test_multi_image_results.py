@@ -11,6 +11,7 @@ from services.config import config
 from services.openai_backend_api import ImagePollTimeoutError, OpenAIBackendAPI
 from services.protocol.conversation import (
     ConversationRequest,
+    ImageGenerationError,
     ImageOutput,
     _generate_single_image,
     extract_conversation_ids,
@@ -231,6 +232,84 @@ class MultiImageResultTests(unittest.TestCase):
 
         self.assertEqual([event["output_index"] for event in done_events], [0, 1])
         self.assertEqual([item["result"] for item in completed["output"]], [first, second])
+
+    def test_responses_stream_failure_before_created_raises(self) -> None:
+        """生图在首包前失败时应直接抛错（HTTP 层可返回 400/503/502），而不是先发 response.created。"""
+        def failing():
+            raise ImageGenerationError(
+                "image quota is temporarily busy, please retry later",
+                status_code=503, error_type="server_error", code="image_pool_busy",
+            )
+            yield  # pragma: no cover
+
+        with self.assertRaises(ImageGenerationError) as ctx:
+            list(stream_image_response(failing(), "draw", "gpt-image-2"))
+
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(ctx.exception.code, "image_pool_busy")
+
+    def test_responses_stream_failure_after_created_emits_failed_event(self) -> None:
+        def failing():
+            yield ImageOutput(
+                kind="progress", model="gpt-image-2", index=1, total=1,
+                text="working", upstream_event_type="conversation.delta",
+            )
+            raise ImageGenerationError(
+                "image quota is temporarily busy, please retry later",
+                status_code=503, error_type="server_error", code="image_pool_busy",
+            )
+
+        events = list(stream_image_response(failing(), "draw", "gpt-image-2"))
+
+        self.assertEqual(events[0]["type"], "response.created")
+        failed = events[-1]
+        self.assertEqual(failed["type"], "response.failed")
+        self.assertEqual(failed["response"]["status"], "failed")
+        self.assertEqual(failed["response"]["error"]["code"], "image_pool_busy")
+
+    def test_parallel_all_failed_preserves_original_status_code(self) -> None:
+        def fail(*_args, **_kwargs):
+            raise ImageGenerationError(
+                "你的提示词违反内容政策",
+                status_code=400, error_type="invalid_request_error",
+                code="content_policy_violation",
+            )
+
+        request = ConversationRequest(model="gpt-image-2", prompt="x", n=2)
+        with (
+            mock.patch.dict(config.data, {"image_parallel_generation": True}),
+            mock.patch("services.protocol.conversation._generate_single_image", side_effect=fail),
+        ):
+            with self.assertRaises(ImageGenerationError) as ctx:
+                list(stream_image_outputs_with_pool(request))
+
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(ctx.exception.error_type, "invalid_request_error")
+        self.assertEqual(ctx.exception.code, "content_policy_violation")
+
+    def test_serial_partial_success_keeps_successful_image(self) -> None:
+        result = ImageOutput(
+            kind="result", model="gpt-image-2", index=1, total=1, data=[{"b64_json": "ok"}],
+        )
+
+        def fake(_request, index, _total):
+            if index == 1:
+                return [result]
+            raise ImageGenerationError(
+                "你的提示词违反内容政策",
+                status_code=400, error_type="invalid_request_error",
+                code="content_policy_violation",
+            )
+
+        request = ConversationRequest(model="gpt-image-2", prompt="x", n=2)
+        with (
+            mock.patch.dict(config.data, {"image_parallel_generation": False}),
+            mock.patch("services.protocol.conversation._generate_single_image", side_effect=fake),
+        ):
+            outputs = list(stream_image_outputs_with_pool(request))
+
+        self.assertEqual([output.kind for output in outputs], ["result"])
+        self.assertEqual(outputs[0].data, [{"b64_json": "ok"}])
 
     def test_text_reply_retry_poll_uses_configured_timeout_without_300_second_floor(self) -> None:
         backend = mock.Mock()

@@ -5,6 +5,7 @@ import type { ComponentProps } from "react";
 import {
   ArrowLeftRight,
   Ban,
+  CalendarDays,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -21,6 +22,7 @@ import {
   Search,
   TimerReset,
   Trash2,
+  Upload,
   UserRound,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -78,12 +80,14 @@ const accountStatusOptions: { label: string; value: AccountStatus | "all" }[] = 
   { label: "禁用", value: "禁用" },
 ];
 
-type AvailabilityFilter = "all" | "available" | "cooling" | "unavailable";
+type AvailabilityFilter = "all" | "available" | "cooling" | "upload_cooling" | "daily_limit" | "unavailable";
 
 const availabilityOptions: { label: string; value: AvailabilityFilter }[] = [
   { label: "全部可用情况", value: "all" },
   { label: "可生图", value: "available" },
-  { label: "冷却等待释放", value: "cooling" },
+  { label: "生图冷却等待释放", value: "cooling" },
+  { label: "上传冷却", value: "upload_cooling" },
+  { label: "达每日上限", value: "daily_limit" },
   { label: "其它不可用", value: "unavailable" },
 ];
 
@@ -110,7 +114,9 @@ const statusMeta: Record<
 const metricCards = [
   { key: "total", label: "账户总数", color: "text-stone-900", icon: UserRound },
   { key: "active", label: "正常状态", color: "text-emerald-600", icon: CheckCircle2 },
-  { key: "cooling", label: "冷却等待释放", color: "text-amber-600", icon: Clock },
+  { key: "cooling", label: "生图冷却等待释放", color: "text-amber-600", icon: Clock },
+  { key: "uploadCooling", label: "上传冷却", color: "text-sky-600", icon: Upload },
+  { key: "dailyLimited", label: "达每日上限", color: "text-violet-600", icon: CalendarDays },
   { key: "limited", label: "限流账户", color: "text-orange-500", icon: CircleAlert },
   { key: "abnormal", label: "异常账户", color: "text-rose-500", icon: CircleOff },
   { key: "disabled", label: "禁用账户", color: "text-stone-500", icon: Ban },
@@ -132,12 +138,45 @@ function cooldownRemainingSecs(account: Account) {
   return Math.max(0, Number(account.image_cooldown_remaining_secs ?? 0));
 }
 
+function uploadCooldownRemainingSecs(account: Account) {
+  return Math.max(0, Number(account.upload_cooldown_remaining_secs ?? 0));
+}
+
 function isImageCooling(account: Account) {
   return cooldownRemainingSecs(account) > 0;
 }
 
+function isUploadCooling(account: Account) {
+  return uploadCooldownRemainingSecs(account) > 0;
+}
+
+function isDailyLimited(account: Account) {
+  const limit = Math.max(0, Number(account.daily_image_limit ?? 0));
+  const count = Math.max(0, Number(account.daily_image_count ?? 0));
+  if (account.daily_image_limited) {
+    return true;
+  }
+  return limit > 0 && count >= limit;
+}
+
 function isImageSchedulable(account: Account) {
-  return account.status === "正常" && Math.max(0, Number(account.quota)) > 0 && !isImageCooling(account);
+  return (
+    account.status === "正常"
+    && Math.max(0, Number(account.quota)) > 0
+    && !isImageCooling(account)
+    && !isUploadCooling(account)
+    && !isDailyLimited(account)
+  );
+}
+
+type AccountAvailability = "available" | "cooling" | "upload_cooling" | "daily_limit" | "unavailable";
+
+function accountAvailability(account: Account): AccountAvailability {
+  if (isImageCooling(account)) return "cooling";
+  if (isUploadCooling(account)) return "upload_cooling";
+  if (isDailyLimited(account)) return "daily_limit";
+  if (isImageSchedulable(account)) return "available";
+  return "unavailable";
 }
 
 function formatCooldownWait(seconds: number) {
@@ -327,10 +366,7 @@ function AccountsPageContent() {
       const typeMatched = typeFilter === "all" || displayAccountType(account) === typeFilter;
       const statusMatched = statusFilter === "all" || account.status === statusFilter;
       const availabilityMatched =
-        availabilityFilter === "all" ||
-        (availabilityFilter === "available" && isImageSchedulable(account)) ||
-        (availabilityFilter === "cooling" && isImageCooling(account)) ||
-        (availabilityFilter === "unavailable" && !isImageSchedulable(account) && !isImageCooling(account));
+        availabilityFilter === "all" || accountAvailability(account) === availabilityFilter;
       return searchMatched && typeMatched && statusMatched && availabilityMatched;
     });
   }, [accounts, query, statusFilter, typeFilter, availabilityFilter]);
@@ -346,12 +382,14 @@ function AccountsPageContent() {
     const total = accounts.length;
     const active = accounts.filter((item) => item.status === "正常").length;
     const cooling = accounts.filter(isImageCooling).length;
+    const uploadCooling = accounts.filter((item) => !isImageCooling(item) && isUploadCooling(item)).length;
+    const dailyLimited = accounts.filter((item) => !isImageCooling(item) && !isUploadCooling(item) && isDailyLimited(item)).length;
     const limited = accounts.filter((item) => item.status === "限流").length;
     const abnormal = accounts.filter((item) => item.status === "异常").length;
     const disabled = accounts.filter((item) => item.status === "禁用").length;
     const quota = formatQuotaSummary(accounts);
 
-    return { total, active, cooling, limited, abnormal, disabled, quota };
+    return { total, active, cooling, uploadCooling, dailyLimited, limited, abnormal, disabled, quota };
   }, [accounts]);
 
   const accountTypeOptions = useMemo(
@@ -456,7 +494,7 @@ function AccountsPageContent() {
     try {
       const data = await clearAccountCooldown(accessTokens);
       if (data.cleared > 0) {
-        toast.success(`已解除 ${data.cleared} 个账号的生图冷却`);
+        toast.success(`已解除 ${data.cleared} 个账号的冷却`);
         await loadAccounts(true);
       } else {
         toast.info("所选账号当前没有处于冷却状态");
@@ -565,6 +603,8 @@ function AccountsPageContent() {
                 total: accounts.length,
                 active: runningActive,
                 cooling: summary.cooling,
+                uploadCooling: summary.uploadCooling,
+                dailyLimited: summary.dailyLimited,
                 limited: runningLimited,
                 abnormal: runningAbnormal,
                 disabled: runningDisabled,
@@ -1094,7 +1134,7 @@ function AccountsPageContent() {
       </Dialog>
 
       <section className="space-y-3">
-        <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-4 xl:grid-cols-7">
+        <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5">
           {metricCards.map((item) => {
             const Icon = item.icon;
             const value = (refreshSummary ?? summary)[item.key];
@@ -1108,8 +1148,14 @@ function AccountsPageContent() {
                         item.key === "active"
                           ? "按账号状态统计，包含冷却中和额度为 0 的账号；真正可生图的数量请用「可用情况 → 可生图」筛选查看"
                           : item.key === "quota"
-                            ? "只统计状态正常、有额度且不在冷却中的账号（选号会跳过冷却中的号）"
-                            : undefined
+                            ? "只统计状态正常、有额度、未处于生图/上传冷却且未达每日上限的账号（选号会跳过这些账号）"
+                            : item.key === "uploadCooling"
+                              ? "带参考图上传接口返回 429 的账号；只影响图生图/带参考图请求，纯文生图仍可能可用"
+                              : item.key === "dailyLimited"
+                                ? "北京时间自然日今日成功生图数达到「单账号每日生图上限」的账号，次日 00:00 自动恢复"
+                                : item.key === "cooling"
+                                  ? "生图对话返回额度/限流文本或超时触发的账号级冷却"
+                                  : undefined
                       }
                     >
                       {item.label}
@@ -1279,7 +1325,7 @@ function AccountsPageContent() {
                   className="h-8 rounded-lg px-3 text-amber-600 hover:bg-amber-50 hover:text-amber-700"
                   onClick={() => void handleClearCooldown(selectedTokens)}
                   disabled={selectedTokens.length === 0}
-                  title="解除所选账号的生图冷却，立即重新参与选号"
+                  title="解除所选账号的生图/上传冷却，立即重新参与选号"
                 >
                   <TimerReset className="size-4" />
                   解除冷却
@@ -1362,6 +1408,17 @@ function AccountsPageContent() {
                     const coolingTitle = `冷却等待释放（${cooldownKindLabel(account)}${
                       account.image_cooldown_reason ? `：${account.image_cooldown_reason}` : ""
                     }）${account.image_cooldown_until_at ? `，预计 ${account.image_cooldown_until_at} 释放` : ""}`;
+                    const uploadCooling = isUploadCooling(account);
+                    const uploadCoolingRemaining = uploadCooldownRemainingSecs(account);
+                    const uploadCoolingTitle = `上传冷却（${account.upload_cooldown_reason || "文件上传限流"}）${
+                      account.upload_cooldown_until_at ? `，预计 ${account.upload_cooldown_until_at} 释放` : ""
+                    }；只影响带参考图的请求`;
+                    const dailyLimited = isDailyLimited(account);
+                    const dailyLimit = Math.max(0, Number(account.daily_image_limit ?? 0));
+                    const dailyCount = Math.max(0, Number(account.daily_image_count ?? 0));
+                    const dailyTitle = `今日（北京时间）成功生图 ${dailyCount} 张${
+                      dailyLimit > 0 ? ` / 上限 ${dailyLimit} 张` : "，未设置每日上限"
+                    }`;
 
                     return (
                       <tr
@@ -1425,6 +1482,26 @@ function AccountsPageContent() {
                                 冷却 {formatCooldownWait(coolingRemaining)}
                               </Badge>
                             ) : null}
+                            {uploadCooling ? (
+                              <Badge
+                                variant="outline"
+                                className="inline-flex items-center gap-1 rounded-md border-sky-200 bg-sky-50 px-2 py-1 text-sky-700"
+                                title={uploadCoolingTitle}
+                              >
+                                <Upload className="size-3.5" />
+                                上传冷却 {formatCooldownWait(uploadCoolingRemaining)}
+                              </Badge>
+                            ) : null}
+                            {dailyLimited ? (
+                              <Badge
+                                variant="secondary"
+                                className="inline-flex items-center gap-1 rounded-md bg-violet-50 px-2 py-1 text-violet-700"
+                                title={`${dailyTitle}，次日 00:00 自动恢复`}
+                              >
+                                <CalendarDays className="size-3.5" />
+                                达日上限 {dailyCount}/{dailyLimit}
+                              </Badge>
+                            ) : null}
                           </div>
                         </td>
                         <td className="px-4 py-3">
@@ -1441,20 +1518,36 @@ function AccountsPageContent() {
                             } catch { return String(raw).slice(0, 10); }
                           })()}
                         </td>
-                        <td className="px-4 py-3">
-                          <Badge variant="info" className="rounded-md">
-                            {formatQuota(account)}
-                          </Badge>
+                        <td className="px-4 py-3" title={dailyTitle}>
+                          <div className="space-y-1">
+                            <Badge variant="info" className="rounded-md">
+                              {formatQuota(account)}
+                            </Badge>
+                            <div className="text-[11px] leading-4 text-stone-400">
+                              {dailyLimit > 0 ? `今日 ${dailyCount}/${dailyLimit}` : `今日 ${dailyCount} 张`}
+                            </div>
+                          </div>
                         </td>
                         <td className="px-4 py-3 text-xs leading-5 text-stone-500">
                           {(() => {
                             const restore = formatRestoreAt(account.restore_at);
                             return (
-                              <div className="space-y-0.5" title={cooling ? coolingTitle : undefined}>
+                              <div className="space-y-0.5" title={cooling ? coolingTitle : uploadCooling ? uploadCoolingTitle : undefined}>
                                 {cooling ? (
                                   <div className="font-medium text-amber-600">
                                     队列等待释放：{cooldownKindLabel(account)} · 剩 {formatCooldownWait(coolingRemaining)}
                                     {account.image_cooldown_until_at ? `（${formatCooldownUntil(account.image_cooldown_until_at)} 释放）` : ""}
+                                  </div>
+                                ) : null}
+                                {uploadCooling ? (
+                                  <div className="font-medium text-sky-600">
+                                    上传冷却：剩 {formatCooldownWait(uploadCoolingRemaining)}
+                                    {account.upload_cooldown_until_at ? `（${formatCooldownUntil(account.upload_cooldown_until_at)} 释放）` : ""}
+                                  </div>
+                                ) : null}
+                                {dailyLimited ? (
+                                  <div className="font-medium text-violet-600">
+                                    今日生图 {dailyCount}/{dailyLimit} 已达上限（次日 00:00 重置）
                                   </div>
                                 ) : null}
                                 {restore.relative ? <div className="font-medium text-stone-700">{restore.relative}</div> : null}
@@ -1488,11 +1581,11 @@ function AccountsPageContent() {
                         <td className="px-4 py-3 text-stone-500">{account.fail}</td>
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-1 text-stone-400">
-                            {cooling ? (
+                            {cooling || uploadCooling ? (
                               <button
                                 type="button"
                                 className="rounded-lg p-2 transition hover:bg-amber-50 hover:text-amber-600"
-                                title="解除冷却（立即重新参与选号）"
+                                title="解除冷却（生图/上传，立即重新参与选号）"
                                 onClick={() => void handleClearCooldown([account.access_token])}
                               >
                                 <TimerReset className="size-4" />

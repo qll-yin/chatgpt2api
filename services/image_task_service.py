@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from services.account_service import account_service
 from services.config import DATA_DIR, config
 from services.content_filter import request_text
 from services.log_service import LOG_TYPE_CALL, log_service, resolve_exception_email, timeout_detail_extra
@@ -274,7 +275,7 @@ class ImageTaskService:
                 raise error
             usage = result.get("usage")
             duration_ms = int((time.time() - started) * 1000)
-            self._update_task(owner, task_id, status=TASK_STATUS_SUCCESS, data=data, usage=usage, error="", duration_ms=duration_ms)
+            self._update_task(owner, task_id, status=TASK_STATUS_SUCCESS, data=data, usage=usage, error="", duration_ms=duration_ms, **({"account_email": account_email} if account_email else {}))
             self._log_call(
                 identity,
                 mode,
@@ -297,7 +298,8 @@ class ImageTaskService:
             duration_ms = int((time.time() - started) * 1000)
             self._update_task(owner, task_id, status=TASK_STATUS_ERROR, error=error_message, data=[],
                               duration_ms=duration_ms,
-                              **({"conversation_id": conversation_id} if conversation_id else {}))
+                              **({"conversation_id": conversation_id} if conversation_id else {}),
+                              **({"account_email": account_email} if account_email else {}))
             self._log_call(
                 identity,
                 mode,
@@ -400,7 +402,6 @@ class ImageTaskService:
     ) -> dict[str, Any]:
         """恢复对已超时任务的轮询，额外等待 extra_timeout_secs 秒。"""
         owner = _owner_id(identity)
-        owner = _owner_id(identity)
         task_id = _clean(task_id)
         task = store.get_image_task(owner, task_id)
         if task is None:
@@ -413,6 +414,9 @@ class ImageTaskService:
         conversation_id = _clean(task.get("conversation_id"))
         if not conversation_id:
             raise ValueError("task has no conversation_id")
+        # 会话属于生成它的账号：续轮询要用该账号的 token/代理去查上游（旧实现传了
+        # 不存在的 proxy_url 参数且没带 token，必抛 TypeError / 401）。
+        access_token = self._resolve_task_access_token(task)
         mode = task.get("mode", "generate")
         model = task.get("model", config.default_image_model)
         # 将任务状态重置为 running
@@ -421,12 +425,28 @@ class ImageTaskService:
         # 启动新线程继续轮询
         thread = threading.Thread(
             target=self._run_resume_poll,
-            args=(owner, task_id, conversation_id, extra_timeout_secs, dict(identity), mode, model),
+            args=(owner, task_id, conversation_id, extra_timeout_secs, dict(identity), mode, model, access_token),
             name=f"image-resume-{task_id[:16]}",
             daemon=True,
         )
         thread.start()
-        return _public_task(task)
+        updated = store.get_image_task(owner, task_id) or task
+        return _public_task(updated)
+
+    @staticmethod
+    def _resolve_task_access_token(task: dict[str, Any]) -> str:
+        """确定续轮询应使用的账号 token：优先任务记录的账号邮箱；旧任务没有邮箱时退回任一文本号。"""
+        email = _clean(task.get("account_email"))
+        if email:
+            account = account_service.get_account_by_email(email)
+            token = _clean((account or {}).get("access_token"))
+            if not token:
+                raise ValueError("任务所属账号已不在号池中，无法继续轮询")
+            return token
+        token = account_service.get_text_access_token()
+        if not token:
+            raise ValueError("号池中没有可用账号，无法继续轮询")
+        return token
 
     def _run_resume_poll(
         self,
@@ -437,6 +457,7 @@ class ImageTaskService:
         identity: dict[str, object],
         mode: str,
         model: str,
+        access_token: str = "",
     ) -> None:
         """后台线程：继续轮询已有 conversation_id 的图片结果。"""
         started = time.time()
@@ -445,7 +466,7 @@ class ImageTaskService:
             from services.openai_backend_api import OpenAIBackendAPI
             from services.protocol.conversation import format_image_result
 
-            backend = OpenAIBackendAPI(proxy_url=config.proxy_url or None)
+            backend = OpenAIBackendAPI(access_token=access_token)
             file_ids, sediment_ids = backend._poll_image_results(
                 conversation_id,
                 extra_timeout_secs,

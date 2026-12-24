@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
@@ -30,22 +31,24 @@ _POLICY_PATTERNS = (
 )
 _QUOTA_PATTERNS = (
     re.compile(
-        r"(套餐.*?(?:额度|額度|配额|配額)不足|"
+        r"((?:套餐.*?)?(?:额度|額度|配额|配額)(?:已)?(?:不足|用完|用盡|用尽|耗尽|耗盡|超限)|"
         r"(?:额度|額度|配额|配額)不足.*?(?:图像|圖像|图片|圖片)|"
         r"(?:会有|會有|将有|將有)更多(?:额度|額度|配额|配額)可用|"
-        r"(?:已)?(?:达到|達到|超出).*?(?:图像|圖像|图片|圖片|生图|生圖).*?(?:上限|限额|限額)|"
+        r"(?:已)?(?:达到|達到|超出|超过|超過).{0,30}?(?:(?:图像|圖像|图片|圖片|生图|生圖)(?:生成)?|生成|次数|次數)(?:的)?(?:次数|次數|数量|數量|张数|張數)?(?:的)?(?:上限|限额|限額)|"
         r"(?:图像|圖像|图片|圖片|生图|生圖)(?:生成)?(?:额度|額度|配额|配額)(?:已)?(?:用完|耗尽|耗盡|不足)|"
         r"plan\s+limit.*image|limit\s+for\s+(?:creating|generating)\s+images|"
         r"image\s+generation\s+limit|more\s+(?:images?\s+)?will\s+be\s+available\s+after|"
         r"reached.*image.*(?:limit|cap)|out\s+of\s+image\s+(?:generation\s+)?(?:credits|quota)|"
-        r"you(?:'ve|\s+have)?\s+reached.*(?:image|limit))",
+        r"you(?:'ve|\s+have)?\s+reached\s+(?:your\s+)?(?:[^.!?\n]{0,40}?\b(?:image|images|image\s+generation|daily|weekly|monthly)\b[^.!?\n]{0,40}?\b(?:limit|cap|quota)|"
+        r"limit\s+for\s+(?:creating|generating|image)|(?:image|images|image\s+generation)\s+(?:limit|cap)))",
         re.IGNORECASE,
     ),
 )
 _RATE_LIMIT_PATTERNS = (
     re.compile(
         r"((?:频率|頻率)限制|(?:请求|請求)(?:过于|過於)(?:频繁|頻繁)|"
-        r"生成.*?(?:过于|過於)(?:频繁|頻繁)|(?:触发|觸發)了.*?(?:系统|系統)?(?:频率|頻率)?(?:限制|限流)|"
+        r"(?:生成|生图|生圖|图片|圖片|图像|圖像|操作)(?:过于|過於)(?:频繁|頻繁)|"
+        r"(?:已被?|账号|帳號)?限流|(?:触发|觸發)了.*?(?:系统|系統)?(?:频率|頻率)?(?:限制|限流)|"
         r"rate\s*limit|too\s+many\s+requests|generating\s+images?\s+too\s+quickly|"
         r"slow\s+down|try\s+again\s+in\s+\d+\s*(?:seconds?|secs?|minutes?|mins?))",
         re.IGNORECASE,
@@ -68,14 +71,18 @@ _REFUSAL_PATTERNS = (
 )
 
 _CN_DURATION_RE = re.compile(
-    r"(?:约|約|等待约?|需要等待约?|请等待?|等|在|after|in|wait(?:\s+about)?)?\s*"
+    r"(?:约|約|等待约?|需要等待约?|请等待?|等|在|after|in|wait(?:\s+about)?)?\s*\*{0,2}\s*"
     r"(\d+)\s*\*{0,2}\s*(?:个)?\s*(小时|小時|分钟|分鐘|秒)"
     r"(?:\s*(?:零|又)?\s*(\d+)\s*\*{0,2}\s*(分钟|分鐘|秒))?",
     re.IGNORECASE,
 )
 _EN_DURATION_RE = re.compile(
-    r"(\d+)\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?)"
-    r"(?:\s*(?:and\s*)?(\d+)\s*(minutes?|mins?|seconds?|secs?))?",
+    r"\*{0,2}\s*(\d+)\s*\*{0,2}\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?)"
+    r"(?:\s*(?:and\s*)?\*{0,2}\s*(\d+)\s*\*{0,2}\s*(minutes?|mins?|seconds?|secs?))?",
+    re.IGNORECASE,
+)
+_UPLOAD_LIMIT_RE = re.compile(
+    r"(upload_protection_limit_exceeded|文件上传上限|文件上傳上限|file\s+upload\s+limit)",
     re.IGNORECASE,
 )
 _CLOCK_TIME_RE = re.compile(
@@ -90,6 +97,106 @@ class AssistantTextDecision:
     kind: str  # content_policy | quota | rate_limit | technical | unknown
     cooldown_secs: float = 0.0
     reason: str = ""
+
+
+@dataclass
+class UploadLimitDecision:
+    matched: bool = False
+    cooldown_secs: float = 0.0
+    reason: str = ""
+
+
+def _structured_reset_seconds(body: object, now: datetime) -> float | None:
+    """从上游 429 body 的 JSON 结构化字段里提取重置秒数（resets_in_seconds / resets_at 等）。"""
+    data: object = body
+    if isinstance(data, str):
+        raw = data.strip()
+        if not raw.startswith("{"):
+            return None
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(data, dict):
+        return None
+    candidates: list[dict] = [data]
+    for key in ("detail", "error"):
+        nested = data.get(key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+    now_ts = now.timestamp()
+    for obj in candidates:
+        for key in ("resets_in_seconds", "clears_in", "retry_after", "retry_after_seconds"):
+            value = obj.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                return float(value)
+        for key in ("resets_at", "reset_after", "reset_at"):
+            value = obj.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                if float(value) > now_ts:
+                    return float(value) - now_ts
+            elif isinstance(value, str) and value.strip():
+                try:
+                    target = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if target.tzinfo is None:
+                    target = target.replace(tzinfo=timezone.utc)
+                seconds = (target.astimezone(timezone.utc) - now).total_seconds()
+                if seconds > 0:
+                    return seconds
+    return None
+
+
+def classify_upload_limit_error(error: object, *, now: datetime | None = None) -> UploadLimitDecision:
+    """识别「带参考图上传文件」时的 429（与生图对话限流分开冷却）。
+
+    ⚠️ 只认 HTTP 429；上传接口的限流不代表账号不能文生图，调用方应只把它记到
+       上传冷却维度，并在需要上传参考图时跳过该号。
+    """
+    try:
+        status = int(getattr(error, "status_code", 0) or 0)
+    except (TypeError, ValueError):
+        return UploadLimitDecision()
+    if status != 429:
+        return UploadLimitDecision()
+    context = str(getattr(error, "context", "") or "")
+    body = getattr(error, "body", None)
+    try:
+        body_text = json.dumps(body, ensure_ascii=False) if isinstance(body, (dict, list)) else str(body or "")
+    except (TypeError, ValueError):
+        body_text = repr(body)
+    is_file_download = context.startswith("/backend-api/files/download") or (
+        context.startswith("/backend-api/files/") and "/download" in context
+    )
+    if is_file_download:
+        # 下载接口的 429 不是上传限流（哪怕 body 里带 upload 字样）
+        return UploadLimitDecision()
+    is_upload = (
+        context.startswith("/backend-api/files")
+        or context in {"image upload", "image_upload"}
+        or bool(_UPLOAD_LIMIT_RE.search(body_text))
+    )
+    if not is_upload:
+        return UploadLimitDecision()
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    seconds = _structured_reset_seconds(body, current)
+    if seconds is None or seconds <= 0:
+        retry_after = getattr(error, "retry_after", None)
+        try:
+            if retry_after is not None and float(retry_after) > 0:
+                seconds = float(retry_after)
+        except (TypeError, ValueError):
+            seconds = None
+    if seconds is None or seconds <= 0:
+        seconds = parse_recovery_seconds(body_text, now=current)
+    if seconds and seconds > 0:
+        seconds = min(max(float(seconds), 30.0), 6 * 3600.0)
+    else:
+        seconds = 0.0
+    return UploadLimitDecision(True, seconds, "文件上传限流")
 
 
 def _parse_duration_seconds(text: str) -> float | None:

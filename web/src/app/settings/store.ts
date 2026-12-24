@@ -219,6 +219,7 @@ function normalizeConfig(config: SettingsConfig): SettingsConfig {
     image_retention_days: Number(config.image_retention_days || 30),
     image_poll_timeout_secs: Number(config.image_poll_timeout_secs || 120),
     image_account_concurrency: Number(config.image_account_concurrency || 3),
+    image_account_daily_limit: Math.max(0, Number(config.image_account_daily_limit || 0)),
     single_image_prompt_enabled: Boolean(config.single_image_prompt_enabled !== false),
     single_image_prompt_suffix: String(config.single_image_prompt_suffix ?? ""),
     single_image_hard_limit: Boolean(config.single_image_hard_limit !== false),
@@ -360,6 +361,7 @@ type SettingsStore = {
   setImageRetentionDays: (value: string) => void;
   setImagePollTimeoutSecs: (value: string) => void;
   setImageAccountConcurrency: (value: string) => void;
+  setImageAccountDailyLimit: (value: string) => void;
   setSingleImagePromptEnabled: (value: boolean) => void;
   setSingleImagePromptSuffix: (value: string) => void;
   setSingleImageHardLimit: (value: boolean) => void;
@@ -495,6 +497,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         image_retention_days: Math.max(1, Number(config.image_retention_days) || 30),
         image_poll_timeout_secs: Math.max(1, Number(config.image_poll_timeout_secs) || 120),
         image_account_concurrency: Math.max(1, Number(config.image_account_concurrency) || 3),
+        image_account_daily_limit: Math.max(0, Number(config.image_account_daily_limit) || 0),
         single_image_prompt_enabled: Boolean(config.single_image_prompt_enabled !== false),
         single_image_prompt_suffix: String(config.single_image_prompt_suffix ?? "").trim(),
         single_image_hard_limit: Boolean(config.single_image_hard_limit !== false),
@@ -613,6 +616,10 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
   setImageAccountConcurrency: (value) => {
     set((state) => state.config ? { config: { ...state.config, image_account_concurrency: value } } : {});
+  },
+
+  setImageAccountDailyLimit: (value) => {
+    set((state) => state.config ? { config: { ...state.config, image_account_daily_limit: value } } : {});
   },
 
   setSingleImagePromptEnabled: (value) => {

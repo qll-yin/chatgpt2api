@@ -768,6 +768,14 @@ class ConfigStore:
             return 3
 
     @property
+    def image_account_daily_limit(self) -> int:
+        """单账号每日生图软上限（北京时间自然日，0 = 不限制）。"""
+        try:
+            return max(0, int(self.data.get("image_account_daily_limit", 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    @property
     def image_quota_wait_secs(self) -> float:
         """请求过来时没有「剩余额度 > 在途」的账号，最多排队等多久（秒）。
 
@@ -1047,6 +1055,7 @@ class ConfigStore:
         data["image_poll_initial_wait_secs"] = self.image_poll_initial_wait_secs
         data["image_timeout_retry_secs"] = self.image_timeout_retry_secs
         data["image_account_concurrency"] = self.image_account_concurrency
+        data["image_account_daily_limit"] = self.image_account_daily_limit
         data["image_quota_wait_secs"] = self.image_quota_wait_secs
         data["custom_image_models"] = self.custom_image_models
         data["image_models"] = self.image_models

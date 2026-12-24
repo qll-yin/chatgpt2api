@@ -23,6 +23,7 @@ from PIL import Image
 
 from services.account_service import account_service
 from services.config import config
+from services.image_error_classify import classify_upload_limit_error
 from services.proxy_service import proxy_settings
 from utils.helper import UpstreamHTTPError, ensure_ok, iter_sse_payloads, new_uuid, normalize_image_output, split_image_model
 from utils.log import logger
@@ -309,6 +310,10 @@ class OpenAIBackendAPI:
                 ensure_ok(response, path)
                 return response
             except UpstreamHTTPError as exc:
+                # 上传保护限流（upload_protection_limit_exceeded 等）不是并发抖动：
+                # 不要在这里短重试，直接抛给上层记账号的「上传冷却」并换号。
+                if classify_upload_limit_error(exc).matched:
+                    raise
                 if not self._is_image_file_concurrency_error(exc) or attempt >= IMAGE_FILE_THROTTLE_RETRIES:
                     raise
                 retry_delay = exc.retry_after

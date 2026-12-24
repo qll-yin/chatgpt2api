@@ -8,7 +8,9 @@
 
 新结构把热字段拆成真列（email / type / status / quota / success / fail /
 source_type / proxy / user_id / created_at / last_used_at / restore_at /
-invalid_count / default_model_slug / export_type），冷字段放 `extra`，
+invalid_count / default_model_slug / export_type / daily_image_date /
+daily_image_count / upload_cooldown_until / upload_cooldown_streak /
+upload_cooldown_reason），冷字段放 `extra`，
 完整快照仍写一份到 `data`（回滚/降级用）。
 
 补列和建索引在应用启动时会自动做（纯 DDL，很快）；**数据回填**用这个脚本，

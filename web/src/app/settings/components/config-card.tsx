@@ -35,6 +35,7 @@ export function ConfigCard() {
   const setImageRetentionDays = useSettingsStore((state) => state.setImageRetentionDays);
   const setImagePollTimeoutSecs = useSettingsStore((state) => state.setImagePollTimeoutSecs);
   const setImageAccountConcurrency = useSettingsStore((state) => state.setImageAccountConcurrency);
+  const setImageAccountDailyLimit = useSettingsStore((state) => state.setImageAccountDailyLimit);
   const setSingleImagePromptEnabled = useSettingsStore((state) => state.setSingleImagePromptEnabled);
   const setSingleImagePromptSuffix = useSettingsStore((state) => state.setSingleImagePromptSuffix);
   const setSingleImageHardLimit = useSettingsStore((state) => state.setSingleImageHardLimit);
@@ -233,6 +234,18 @@ export function ConfigCard() {
               className="h-10 rounded-xl border-stone-200 bg-white"
             />
             <p className="text-xs text-stone-500">限制每个账号同时处理的图片请求数量，默认 3。</p>
+          </div>
+          <div className="space-y-2">
+            <label className="text-sm text-stone-700">单账号每日生图上限</label>
+            <Input
+              value={String(config?.image_account_daily_limit ?? 0)}
+              onChange={(event) => setImageAccountDailyLimit(event.target.value)}
+              placeholder="0"
+              className="h-10 rounded-xl border-stone-200 bg-white"
+            />
+            <p className="text-xs text-stone-500">
+              按北京时间自然日统计每号成功生图数，达到上限后当天不再被选去生图（不影响文本对话与手动刷新额度）；0 表示不限制。
+            </p>
           </div>
           <div className="space-y-3 rounded-xl border border-stone-200 bg-white px-4 py-4 md:col-span-2">
             <div>

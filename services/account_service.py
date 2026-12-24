@@ -71,6 +71,9 @@ class AccountService:
         "rate_limit": (3 * 60, 6 * 60, 15 * 60, 30 * 60),
         "timeout": (5 * 60, 10 * 60, 20 * 60),
     }
+    # 上传冷却阶梯（秒）：带参考图时上传文件接口 429（upload_protection_limit_exceeded 等）。
+    # 与生图冷却分轨：上传被限流不代表账号不能文生图，只影响需要上传参考图的请求。
+    _UPLOAD_COOLDOWN_LADDER: tuple[float, ...] = (5 * 60, 15 * 60, 30 * 60, 60 * 60)
     _IMAGE_TIMEOUT_COOLDOWN_THRESHOLD = 3
     _TOKEN_REFRESH_ERROR_BACKOFF_SECONDS = 5 * 60
     _OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -147,6 +150,10 @@ class AccountService:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
     @staticmethod
+    def _shanghai_today() -> str:
+        return datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+
+    @staticmethod
     def _decode_jwt_payload(token: str) -> dict:
         try:
             payload = str(token or "").split(".")[1]
@@ -221,6 +228,26 @@ class AccountService:
         """
         self._accounts_rev += 1
         self._image_ready_cache.clear()
+
+    def _drop_account_locked(self, access_token: str) -> str:
+        """持锁状态下把账号从内存号池移除并清掉所有内存态字段，返回其绑定的代理。
+
+        ⚠️ 只动内存并返回代理地址；落盘由调用方负责。静态代理绑定名额的释放
+        属于数据库 I/O，必须由调用方在锁外调用 `_release_bind_proxies`。
+        """
+        account = self._accounts.pop(access_token, None) or {}
+        self._image_inflight.pop(access_token, None)
+        self._image_cooldown_until.pop(access_token, None)
+        self._image_cooldown_streak.pop(access_token, None)
+        self._image_cooldown_meta.pop(access_token, None)
+        self._image_timeout_streak.pop(access_token, None)
+        self._quota_calibration_inflight.discard(access_token)
+        self._token_aliases = {
+            old: new
+            for old, new in self._token_aliases.items()
+            if old != access_token and new != access_token
+        }
+        return str(account.get("proxy") or "").strip()
 
     @staticmethod
     def _is_image_account_available(account: dict) -> bool:
@@ -312,6 +339,22 @@ class AccountService:
         normalized["type"] = normalized.get("type") or "free"
         normalized["status"] = normalized.get("status") or "正常"
         normalized["quota"] = max(0, int(normalized.get("quota") if normalized.get("quota") is not None else 0))
+        # 单号每日生图软上限计数（北京时间自然日，仅成功出图 +1）
+        normalized["daily_image_date"] = str(normalized.get("daily_image_date") or "").strip()
+        try:
+            normalized["daily_image_count"] = max(0, int(normalized.get("daily_image_count") or 0))
+        except (TypeError, ValueError):
+            normalized["daily_image_count"] = 0
+        # 上传冷却（独立于生图内存冷却，落库保存；epoch 秒）
+        try:
+            normalized["upload_cooldown_until"] = max(0, int(float(normalized.get("upload_cooldown_until") or 0)))
+        except (TypeError, ValueError):
+            normalized["upload_cooldown_until"] = 0
+        try:
+            normalized["upload_cooldown_streak"] = max(0, int(normalized.get("upload_cooldown_streak") or 0))
+        except (TypeError, ValueError):
+            normalized["upload_cooldown_streak"] = 0
+        normalized["upload_cooldown_reason"] = str(normalized.get("upload_cooldown_reason") or "")[:120]
         normalized["email"] = normalized.get("email") or None
         normalized["user_id"] = normalized.get("user_id") or None
         normalized["proxy"] = str(normalized.get("proxy") or "").strip()
@@ -1143,14 +1186,41 @@ class AccountService:
             quota_value = 0
         return min(max(1, int(max_concurrency)), max(0, quota_value))
 
-    def _image_token_has_slot(self, token: str, max_concurrency: int, now: float) -> bool:
+    def _image_token_has_slot(
+            self,
+            token: str,
+            max_concurrency: int,
+            now: float,
+            *,
+            need_upload: bool = False,
+            wall_now: float | None = None,
+            today: str = "",
+            daily_limit: int = 0,
+    ) -> bool:
         cooldown_until = float(self._image_cooldown_until.get(token, 0.0))
         if cooldown_until > now:
             return False
         account = self._accounts.get(token)
         if account is None:
             return False
+        if need_upload:
+            wall = time.time() if wall_now is None else float(wall_now)
+            try:
+                upload_until = float(account.get("upload_cooldown_until") or 0)
+            except (TypeError, ValueError):
+                upload_until = 0.0
+            if upload_until > wall:
+                return False
         capacity = self._image_slot_capacity(account.get("quota"), max_concurrency)
+        if daily_limit and daily_limit > 0:
+            if not today:
+                today = self._shanghai_today()
+            stored_date = str(account.get("daily_image_date") or "")
+            used = int(account.get("daily_image_count") or 0) if stored_date == today else 0
+            remaining = int(daily_limit) - used
+            if remaining <= 0:
+                return False
+            capacity = min(capacity, remaining)
         if capacity <= 0:
             return False
         # 冷却到期后不再限制为单并发探活 —— 账号各自独立代理 IP，到期即按正常容量调度；
@@ -1164,28 +1234,77 @@ class AccountService:
             plan_type: str | None = None,
             source_type: str | None = None,
             plan_types: set[str] | tuple[str, ...] | None = None,
+            need_upload: bool = False,
     ) -> list[str]:
         max_concurrency = max(1, int(config.image_account_concurrency or 1))
         now = time.monotonic()
+        wall_now = time.time()
+        today = self._shanghai_today()
+        daily_limit = int(config.image_account_daily_limit or 0)
         excluded = set(excluded_tokens or set())
         return [
             token
             for token in self._image_ready_tokens(plan_type, source_type, plan_types)
-            if token not in excluded and self._image_token_has_slot(token, max_concurrency, now)
+            if token not in excluded and self._image_token_has_slot(
+                token,
+                max_concurrency,
+                now,
+                need_upload=need_upload,
+                wall_now=wall_now,
+                today=today,
+                daily_limit=daily_limit,
+            )
         ]
+
+    def has_free_image_slot(
+            self,
+            plan_type: str | None = None,
+            source_type: str | None = None,
+            plan_types: set[str] | tuple[str, ...] | None = None,
+            need_upload: bool = False,
+    ) -> bool:
+        """池里当前是否有任意候选账号还有空闲槽位（未冷却/未达日上限/在途未满/有额度）。
+
+        只用于重试前的快速判断：全部候选都在冷却/满载/达日上限时不必再调一次
+        `get_available_access_token` 等满 `image_quota_wait_secs` 才返回 busy。
+        """
+        max_concurrency = max(1, int(config.image_account_concurrency or 1))
+        with self._image_slot_condition:
+            now = time.monotonic()
+            wall_now = time.time()
+            today = self._shanghai_today()
+            daily_limit = int(config.image_account_daily_limit or 0)
+            return any(
+                self._image_token_has_slot(
+                    token,
+                    max_concurrency,
+                    now,
+                    need_upload=need_upload,
+                    wall_now=wall_now,
+                    today=today,
+                    daily_limit=daily_limit,
+                )
+                for token in self._image_ready_tokens(plan_type, source_type, plan_types)
+            )
 
     def _image_pool_diagnostics_locked(
             self,
             plan_type: str | None = None,
             source_type: str | None = None,
             plan_types: set[str] | tuple[str, ...] | None = None,
+            need_upload: bool = False,
     ) -> dict[str, Any]:
         """池状态快照（诊断 no available image quota 用；调用方必须已持锁）。"""
         now = time.monotonic()
+        wall_now = time.time()
+        today = self._shanghai_today()
+        daily_limit = int(config.image_account_daily_limit or 0)
         status_counts: dict[str, int] = {}
         normal_quota_positive = 0
         normal_zero_quota = 0
         cooling = 0
+        upload_cooling = 0
+        daily_limited = 0
         matching = 0
         for item in self._accounts.values():
             status = str(item.get("status") or "")
@@ -1200,6 +1319,17 @@ class AccountService:
                         and self._account_matches_source_type(item, source_type)
                     ):
                         matching += 1
+                    try:
+                        upload_until = float(item.get("upload_cooldown_until") or 0)
+                    except (TypeError, ValueError):
+                        upload_until = 0.0
+                    if upload_until > wall_now:
+                        upload_cooling += 1
+                    if daily_limit > 0:
+                        stored_date = str(item.get("daily_image_date") or "")
+                        used = int(item.get("daily_image_count") or 0) if stored_date == today else 0
+                        if used >= daily_limit:
+                            daily_limited += 1
                 else:
                     normal_zero_quota += 1
             token = str(item.get("access_token") or "")
@@ -1211,10 +1341,14 @@ class AccountService:
             "normal_quota_positive": normal_quota_positive,
             "normal_zero_quota": normal_zero_quota,
             "cooling_accounts": cooling,
+            "upload_cooling_accounts": upload_cooling,
+            "daily_limited_accounts": daily_limited,
+            "daily_limit": daily_limit,
             "matching_filter_accounts": matching,
             "plan_type": str(plan_type or ""),
             "source_type": str(source_type or ""),
             "plan_types": sorted(str(item or "") for item in (plan_types or ())),
+            "need_upload": bool(need_upload),
         }
 
     def image_pool_diagnostics(
@@ -1222,10 +1356,11 @@ class AccountService:
             plan_type: str | None = None,
             source_type: str | None = None,
             plan_types: set[str] | tuple[str, ...] | None = None,
+            need_upload: bool = False,
     ) -> dict[str, Any]:
         """对外暴露的池状态快照（线程安全）。"""
         with self._lock:
-            return self._image_pool_diagnostics_locked(plan_type, source_type, plan_types)
+            return self._image_pool_diagnostics_locked(plan_type, source_type, plan_types, need_upload)
 
     @staticmethod
     def _no_image_quota_error(
@@ -1263,6 +1398,7 @@ class AccountService:
             plan_type: str | None = None,
             source_type: str | None = None,
             plan_types: set[str] | tuple[str, ...] | None = None,
+            need_upload: bool = False,
     ) -> str:
         max_concurrency = max(1, int(config.image_account_concurrency or 1))
         wait_secs = float(config.image_quota_wait_secs or 0.0)
@@ -1275,10 +1411,21 @@ class AccountService:
                     # 池子里根本没有（可用的）账号 —— 等也没用，直接判没额度
                     err = self._no_image_quota_error(plan_type, source_type)
                     err.pool_diagnostics = self._image_pool_diagnostics_locked(
-                        plan_type, source_type, plan_types
+                        plan_type, source_type, plan_types, need_upload
                     )
                     raise err
+
+                def _busy_error() -> ImagePoolBusyError:
+                    err = self._image_pool_busy_error(plan_type, source_type)
+                    err.pool_diagnostics = self._image_pool_diagnostics_locked(
+                        plan_type, source_type, plan_types, need_upload
+                    )
+                    return err
+
                 now = time.monotonic()
+                wall_now = time.time()
+                today = self._shanghai_today()
+                daily_limit = int(config.image_account_daily_limit or 0)
                 start = self._index
                 has_eligible = False
                 for offset in range(len(tokens)):
@@ -1286,7 +1433,15 @@ class AccountService:
                     if token in excluded:
                         continue
                     has_eligible = True
-                    if not self._image_token_has_slot(token, max_concurrency, now):
+                    if not self._image_token_has_slot(
+                        token,
+                        max_concurrency,
+                        now,
+                        need_upload=need_upload,
+                        wall_now=wall_now,
+                        today=today,
+                        daily_limit=daily_limit,
+                    ):
                         continue
                     # 游标越过刚选中的这个，下一次从它后面开始（负载均衡）
                     self._index = (start + offset + 1) % len(tokens)
@@ -1295,14 +1450,14 @@ class AccountService:
                 if not has_eligible:
                     # 候选都在本请求的排除列表里（已经挨个试过）→ 不再等；
                     # 但池子里确实还有账号，属于临时不可调度，返回 503 busy 而非 429 没额度。
-                    raise self._image_pool_busy_error(plan_type, source_type)
-                # 有账号但都满了（在途吃满额度 / 并发上限 / 冷却中）：
+                    raise _busy_error()
+                # 有账号但都满了（在途吃满额度 / 并发上限 / 冷却中 / 达每日上限）：
                 # 等某个在途请求结束再重新判断，超过等待上限按「暂时繁忙」处理。
                 if not deadline:
-                    raise self._image_pool_busy_error(plan_type, source_type)
+                    raise _busy_error()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise self._image_pool_busy_error(plan_type, source_type)
+                    raise _busy_error()
                 self._image_slot_condition.wait(timeout=min(1.0, remaining))
 
     def release_image_slot(self, access_token: str) -> None:
@@ -1323,15 +1478,17 @@ class AccountService:
             source_type: str | None = None,
             plan_types: set[str] | tuple[str, ...] | None = None,
             excluded_tokens: set[str] | None = None,
+            need_upload: bool = False,
     ) -> str:
         """从候选池中获取一个可用的图片生图 token。
 
-        选号**只在本地状态里选**（status / quota / 在途 / 冷却），不再每张图都
+        选号**只在本地状态里选**（status / quota / 在途 / 冷却 / 上传冷却 / 每日上限），不再每张图都
         打上游接口做远程校验 —— 以前每张图都要调 fetch_remote_info 打三个上游
         请求，既慢（尾延迟直接吃掉生图超时预算），又容易因其中一个失败而误换号。
         额度由手动刷新 / 定时 watcher / 入池刷新更新。
 
         excluded_tokens：本次请求里已经试过/已经超时的号，优先避开。
+        need_upload：本次请求需要上传参考图，会额外跳过处于「上传冷却」的账号。
         """
         attempted_tokens: set[str] = {str(t or "") for t in (excluded_tokens or set()) if t}
         for _attempt in range(20):  # 防止 token 变化导致无限循环
@@ -1340,6 +1497,7 @@ class AccountService:
                 plan_type=plan_type,
                 source_type=source_type,
                 plan_types=plan_types,
+                need_upload=need_upload,
             )
             attempted_tokens.add(access_token)
             account = self.get_account(access_token)
@@ -1358,7 +1516,7 @@ class AccountService:
         )
         with self._image_slot_condition:
             err.pool_diagnostics = self._image_pool_diagnostics_locked(
-                plan_type, source_type, plan_types
+                plan_type, source_type, plan_types, need_upload
             )
         raise err
 
@@ -1440,6 +1598,8 @@ class AccountService:
         """
         now = time.monotonic()
         wall_now = time.time()
+        today = self._shanghai_today()
+        daily_limit = int(config.image_account_daily_limit or 0)
         with self._lock:
             result = []
             for item in self._accounts.values():
@@ -1465,6 +1625,31 @@ class AccountService:
                     account["image_cooldown_kind"] = ""
                     account["image_cooldown_reason"] = ""
                     account["image_cooldown_streak"] = 0
+                # 上传冷却（持久字段，独立于生图冷却；只影响带参考图的请求）
+                try:
+                    upload_until = float(account.get("upload_cooldown_until") or 0)
+                except (TypeError, ValueError):
+                    upload_until = 0.0
+                upload_remaining = int(upload_until - wall_now + 0.999) if upload_until > wall_now else 0
+                if upload_remaining > 0:
+                    account["upload_cooldown_remaining_secs"] = upload_remaining
+                    account["upload_cooldown_until_at"] = datetime.fromtimestamp(
+                        upload_until
+                    ).strftime("%Y-%m-%d %H:%M:%S")
+                    account["upload_cooldown_reason"] = str(account.get("upload_cooldown_reason") or "")
+                    account["upload_cooldown_streak"] = int(account.get("upload_cooldown_streak") or 0)
+                else:
+                    account["upload_cooldown_remaining_secs"] = 0
+                    account["upload_cooldown_until_at"] = None
+                    account["upload_cooldown_reason"] = ""
+                    account["upload_cooldown_streak"] = 0
+                # 每日生图软上限：只展示今天的有效计数（跨天按 0 计）
+                stored_date = str(account.get("daily_image_date") or "")
+                today_count = int(account.get("daily_image_count") or 0) if stored_date == today else 0
+                account["daily_image_date"] = today
+                account["daily_image_count"] = today_count
+                account["daily_image_limit"] = daily_limit
+                account["daily_image_limited"] = bool(daily_limit > 0 and today_count >= daily_limit)
                 result.append(account)
             return result
 
@@ -1549,8 +1734,6 @@ class AccountService:
                 current = self._accounts.get(access_token)
                 if current is None:
                     added += 1
-                    self._cumulative_total += 1
-                    self._save_cumulative_total()
                     current = {"created_at": self._now()}
                 else:
                     skipped += 1
@@ -1567,6 +1750,9 @@ class AccountService:
                 )
                 if account is not None:
                     self._accounts[access_token] = account
+            if added:
+                self._cumulative_total += added
+                self._save_cumulative_total()
             self._save_accounts()
             log_service.add(LOG_TYPE_ACCOUNT, f"新增 {added} 个账号，跳过 {skipped} 个",
                             {"added": added, "skipped": skipped})
@@ -1618,6 +1804,9 @@ class AccountService:
     def update_account(self, access_token: str, updates: dict, quiet: bool = False) -> dict | None:
         if not access_token:
             return None
+        removed = False
+        removed_proxy = ""
+        account: dict | None = None
         with self._lock:
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
@@ -1627,24 +1816,25 @@ class AccountService:
             if account is None:
                 return None
             if account.get("status") == "限流" and config.auto_remove_rate_limited_accounts:
-                self._accounts.pop(access_token, None)
-                self._image_cooldown_until.pop(access_token, None)
-                self._image_cooldown_streak.pop(access_token, None)
-                self._image_cooldown_meta.pop(access_token, None)
-                self._image_timeout_streak.pop(access_token, None)
+                removed = True
+                removed_proxy = self._drop_account_locked(access_token)
                 self._save_accounts()
                 log_service.add(LOG_TYPE_ACCOUNT, "自动移除限流账号", {"token": anonymize_token(access_token)})
-                return None
-            self._accounts[access_token] = account
-            # 单账号变更 → 只写这一行（数据库后端），避免整表重写
-            self._persist_account(access_token)
-            # 手动改额度/状态后，等在队列里的请求要立刻重新判断，别傻等满 15 秒
-            self._image_slot_condition.notify_all()
-            if not quiet:
-                log_service.add(LOG_TYPE_ACCOUNT, "更新账号",
-                                {"token": anonymize_token(access_token), "status": account.get("status")})
-            return dict(account)
-        return None
+                self._image_slot_condition.notify_all()
+            else:
+                self._accounts[access_token] = account
+                # 单账号变更 → 只写这一行（数据库后端），避免整表重写
+                self._persist_account(access_token)
+                # 手动改额度/状态后，等在队列里的请求要立刻重新判断，别傻等满 15 秒
+                self._image_slot_condition.notify_all()
+                if not quiet:
+                    log_service.add(LOG_TYPE_ACCOUNT, "更新账号",
+                                    {"token": anonymize_token(access_token), "status": account.get("status")})
+        if removed:
+            # 释放静态代理绑定名额是数据库 I/O，放到锁外做
+            _release_bind_proxies([removed_proxy])
+            return None
+        return dict(account) if account is not None else None
 
     def _record_refresh_success(self, access_token: str) -> None:
         with self._lock:
@@ -1716,6 +1906,7 @@ class AccountService:
         attempt_started: float | None = None,
         kind: str = "",
         reason: str = "",
+        used_upload: bool = False,
     ) -> dict | None:
         if not access_token:
             return None
@@ -1732,6 +1923,9 @@ class AccountService:
                     "reason": "生图请求失败保护",
                 }
                 self._image_slot_condition.notify_all()
+        removed = False
+        removed_proxy = ""
+        account: dict | None = None
         with self._lock:
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
@@ -1742,6 +1936,23 @@ class AccountService:
             if success:
                 next_item["success"] = int(next_item.get("success") or 0) + 1
                 next_item["quota"] = max(0, int(next_item.get("quota") or 0) - 1)
+                # 单号每日生图软上限：按北京时间自然日只统计成功出图
+                today = self._shanghai_today()
+                if str(next_item.get("daily_image_date") or "") == today:
+                    next_item["daily_image_count"] = int(next_item.get("daily_image_count") or 0) + 1
+                else:
+                    next_item["daily_image_date"] = today
+                    next_item["daily_image_count"] = 1
+                # 上传冷却探活成功：仅当本次确实走了上传且冷却已到期（或未被兄弟覆盖）才清
+                if used_upload:
+                    try:
+                        upload_until = float(next_item.get("upload_cooldown_until") or 0)
+                    except (TypeError, ValueError):
+                        upload_until = 0.0
+                    if upload_until <= time.time():
+                        next_item["upload_cooldown_until"] = 0
+                        next_item["upload_cooldown_streak"] = 0
+                        next_item["upload_cooldown_reason"] = ""
                 if next_item["quota"] == 0:
                     next_item["status"] = "限流"
                     next_item["restore_at"] = next_item.get("restore_at") or None
@@ -1777,25 +1988,25 @@ class AccountService:
             if account is None:
                 return None
             if account.get("status") == "限流" and config.auto_remove_rate_limited_accounts:
-                self._accounts.pop(access_token, None)
-                self._image_cooldown_until.pop(access_token, None)
-                self._image_cooldown_streak.pop(access_token, None)
-                self._image_cooldown_meta.pop(access_token, None)
-                self._image_timeout_streak.pop(access_token, None)
+                removed = True
+                removed_proxy = self._drop_account_locked(access_token)
                 self._save_accounts()
                 log_service.add(LOG_TYPE_ACCOUNT, "自动移除限流账号", {"token": anonymize_token(access_token)})
                 # 额度/状态变了 → 唤醒等在「没号可用」上的请求重新判断
                 self._image_slot_condition.notify_all()
-                return None
-            self._accounts[access_token] = account
-            # 每张图成功/失败都会走到这里 —— 只写这一行，
-            # 不能把整个号池重新序列化（几千个号时那是一张图写几千行）。
-            self._persist_account(access_token)
-            # ⚠️ 额度变化必须唤醒等待者：额度由 1 → 0 时，等在队列里的请求要
-            #    立刻醒来发现「没号了」并返回 429，而不是继续傻等到超时上限。
-            self._image_slot_condition.notify_all()
-            return dict(account)
-        return None
+            else:
+                self._accounts[access_token] = account
+                # 每张图成功/失败都会走到这里 —— 只写这一行，
+                # 不能把整个号池重新序列化（几千个号时那是一张图写几千行）。
+                self._persist_account(access_token)
+                # ⚠️ 额度变化必须唤醒等待者：额度由 1 → 0 时，等在队列里的请求要
+                #    立刻醒来发现「没号了」并返回 429，而不是继续傻等到超时上限。
+                self._image_slot_condition.notify_all()
+        if removed:
+            # 释放静态代理绑定名额是数据库 I/O，放到锁外做
+            _release_bind_proxies([removed_proxy])
+            return None
+        return dict(account) if account is not None else None
 
     def _apply_image_cooldown_locked(
         self,
@@ -1857,10 +2068,10 @@ class AccountService:
         return apply_secs
 
     def clear_image_cooldown(self, access_tokens: list[str]) -> dict:
-        """手动解除指定账号的生图冷却（等待释放）状态。
+        """手动解除指定账号的冷却（生图冷却 + 上传冷却）状态。
 
-        只清内存态冷却字段（冷却截止时间/阶梯/原因/连续超时计数），不动账号
-        status 与 quota；解除后账号立刻重新参与选号。
+        生图冷却清内存态字段，上传冷却清持久字段；不动账号 status/quota 与每日
+        生图计数，解除后账号立刻重新参与选号。
         """
         targets = [str(t or "").strip() for t in (access_tokens or []) if str(t or "").strip()]
         if not targets:
@@ -1869,18 +2080,38 @@ class AccountService:
         with self._image_slot_condition:
             for raw in targets:
                 token = self._resolve_access_token_locked(raw)
-                if token not in self._accounts:
+                account = self._accounts.get(token)
+                if account is None:
                     continue
+                try:
+                    upload_until = float(account.get("upload_cooldown_until") or 0)
+                except (TypeError, ValueError):
+                    upload_until = 0.0
+                had_upload = bool(
+                    upload_until > 0
+                    or int(account.get("upload_cooldown_streak") or 0) > 0
+                    or str(account.get("upload_cooldown_reason") or "")
+                )
                 had = (
                     token in self._image_cooldown_until
                     or token in self._image_cooldown_streak
                     or token in self._image_cooldown_meta
                     or token in self._image_timeout_streak
+                    or had_upload
                 )
                 self._image_cooldown_until.pop(token, None)
                 self._image_cooldown_streak.pop(token, None)
                 self._image_cooldown_meta.pop(token, None)
                 self._image_timeout_streak.pop(token, None)
+                if had_upload:
+                    next_item = dict(account)
+                    next_item["upload_cooldown_until"] = 0
+                    next_item["upload_cooldown_streak"] = 0
+                    next_item["upload_cooldown_reason"] = ""
+                    normalized = self._normalize_account(next_item)
+                    if normalized is not None:
+                        self._accounts[token] = normalized
+                        self._persist_account(token)
                 if had:
                     cleared_tokens.append(token)
             if cleared_tokens:
@@ -1896,6 +2127,64 @@ class AccountService:
                 },
             )
         return {"cleared": len(cleared_tokens)}
+
+    def record_upload_cooldown(
+        self,
+        access_token: str,
+        *,
+        cooldown_secs: float = 0.0,
+        reason: str = "",
+        attempt_started: float | None = None,
+    ) -> float:
+        """记录账号「上传冷却」（带参考图上传文件 429），独立于生图冷却。
+
+        返回本次生效的冷却秒数。上传冷却落库保存（重启不丢），阶梯 5/15/30/60 分钟；
+        文案/响应里有明确恢复时间则优先使用。
+        """
+        if not access_token:
+            return 0.0
+        with self._image_slot_condition:
+            token = self._resolve_access_token_locked(access_token)
+            current = self._accounts.get(token)
+            if current is None:
+                return 0.0
+            now = time.time()
+            try:
+                current_until = float(current.get("upload_cooldown_until") or 0)
+            except (TypeError, ValueError):
+                current_until = 0.0
+            started = float(attempt_started) if attempt_started is not None else now
+            previous_streak = int(current.get("upload_cooldown_streak") or 0)
+            if current_until <= 0 or current_until <= started:
+                streak = previous_streak + 1
+            else:
+                streak = max(previous_streak, 1)
+            ladder = self._UPLOAD_COOLDOWN_LADDER
+            default_secs = ladder[min(streak, len(ladder)) - 1]
+            apply_secs = float(cooldown_secs) if cooldown_secs and cooldown_secs > 0 else float(default_secs)
+            until = int(now + apply_secs)
+            next_item = dict(current)
+            next_item["upload_cooldown_until"] = max(int(current_until), until)
+            next_item["upload_cooldown_streak"] = streak
+            next_item["upload_cooldown_reason"] = str(reason or "文件上传限流")[:120]
+            account = self._normalize_account(next_item)
+            if account is None:
+                return 0.0
+            self._accounts[token] = account
+            self._persist_account(token)
+            self._image_slot_condition.notify_all()
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                "生图账号进入上传冷却",
+                {
+                    "token": anonymize_token(token),
+                    "email": str(account.get("email") or ""),
+                    "reason": str(reason or "文件上传限流")[:120],
+                    "streak": streak,
+                    "cooldown_secs": round(apply_secs, 1),
+                },
+            )
+            return apply_secs
 
     def record_image_limit_cooldown(
         self,

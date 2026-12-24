@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import time
 import uuid
 from typing import Any, Iterable, Iterator
@@ -10,6 +11,7 @@ from services.config import config
 from services.protocol.chat_completion_cache import cache_key, chat_completion_cache, normalize_text_messages
 from services.protocol.conversation import (
     ConversationRequest,
+    ImageGenerationError,
     ImageOutput,
     count_message_image_tokens,
     count_message_text_tokens,
@@ -17,6 +19,7 @@ from services.protocol.conversation import (
     effective_image_quality,
     encode_images,
     normalize_messages,
+    public_image_error_message,
     stream_image_outputs_with_pool,
     stream_text_deltas,
     text_backend,
@@ -30,6 +33,7 @@ from services.protocol.web_search_tool import (
     search_query_from_messages,
     text_with_url_citations,
 )
+from services.openai_backend_api import ImagePollTimeoutError
 from utils.helper import extract_image_from_message_content, extract_response_prompt, has_response_image_generation_tool
 from utils.image_tokens import (
     count_image_content_tokens,
@@ -290,6 +294,35 @@ def response_completed(
     return response
 
 
+def response_failed(
+    response_id: str,
+    model: str,
+    created: int,
+    exc: object = None,
+    message: str = "",
+) -> dict[str, Any]:
+    """流式生图在首个事件之后失败时的事件（此时 HTTP 200 已发出，无法再改状态码）。"""
+    text = message or public_image_error_message(str(exc or "")) or "image generation failed"
+    code = str(
+        getattr(exc, "code", "")
+        or ("image_timeout" if isinstance(exc, ImagePollTimeoutError) else "server_error")
+    )
+    return {
+        "type": "response.failed",
+        "response": {
+            "id": response_id,
+            "object": "response",
+            "created_at": created,
+            "status": "failed",
+            "error": {"code": code, "message": text},
+            "incomplete_details": None,
+            "model": model,
+            "output": [],
+            "parallel_tool_calls": False,
+        },
+    }
+
+
 def text_response_parts(body: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     model = str(body.get("model") or "auto").strip() or "auto"
     messages = normalize_text_messages(normalize_messages(messages_from_input(body.get("input"), body.get("instructions"))))
@@ -371,37 +404,59 @@ def stream_image_response(
 ) -> Iterator[dict[str, Any]]:
     response_id = f"resp_{uuid.uuid4().hex}"
     created = int(time.time())
+    # 先取出第一个输出再发 response.created：如果生图在首包前就失败（内容政策 400、
+    # 池繁忙 503、超时 502 等），HTTP 状态码仍能正常返回错误，而不是 200 后流中断。
+    iterator = iter(image_outputs)
+    try:
+        first_output = next(iterator)
+    except StopIteration as exc:
+        raise RuntimeError("image generation failed") from exc
+    except ImagePollTimeoutError as exc:
+        # 走统一的生图错误响应（超时文案脱敏为 502 image_timeout）
+        raise ImageGenerationError(
+            "image generation timed out, please try again",
+            status_code=502,
+            error_type="server_error",
+            code="image_timeout",
+        ) from exc
     yield response_created(response_id, model, created)
-    for output in image_outputs:
-        if output.kind == "message":
-            text = output.text
-            item = text_output_item(text)
-            usage = token_usage(
-                input_text_tokens=count_text_tokens(prompt, model),
-                input_image_tokens=input_image_tokens,
-                output_text_tokens=count_text_tokens(text, model),
-            )
-            yield {"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0, "content_index": 0, "delta": text}
-            yield {"type": "response.output_text.done", "item_id": item["id"], "output_index": 0, "content_index": 0, "text": text}
-            yield {"type": "response.output_item.done", "output_index": 0, "item": item}
-            yield response_completed(response_id, model, created, [item], usage)
-            return
-        if output.kind != "result":
-            continue
-        items = image_output_items(prompt, output.data)
-        if items:
-            usage = image_usage(
-                input_text_tokens=count_text_tokens(prompt, model),
-                input_image_tokens=input_image_tokens,
-                output_tokens=count_image_output_items_tokens(
-                    output.data, size, effective_image_quality(quality, model)
-                ),
-            )
-            for output_index, item in enumerate(items):
-                yield {"type": "response.output_item.done", "output_index": output_index, "item": item}
-            yield response_completed(response_id, model, created, items, usage)
-            return
-    raise RuntimeError("image generation failed")
+    try:
+        for output in itertools.chain([first_output], iterator):
+            if output.kind == "message":
+                text = output.text
+                item = text_output_item(text)
+                usage = token_usage(
+                    input_text_tokens=count_text_tokens(prompt, model),
+                    input_image_tokens=input_image_tokens,
+                    output_text_tokens=count_text_tokens(text, model),
+                )
+                yield {"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0, "content_index": 0, "delta": text}
+                yield {"type": "response.output_text.done", "item_id": item["id"], "output_index": 0, "content_index": 0, "text": text}
+                yield {"type": "response.output_item.done", "output_index": 0, "item": item}
+                yield response_completed(response_id, model, created, [item], usage)
+                return
+            if output.kind != "result":
+                continue
+            items = image_output_items(prompt, output.data)
+            if items:
+                usage = image_usage(
+                    input_text_tokens=count_text_tokens(prompt, model),
+                    input_image_tokens=input_image_tokens,
+                    output_tokens=count_image_output_items_tokens(
+                        output.data, size, effective_image_quality(quality, model)
+                    ),
+                )
+                for output_index, item in enumerate(items):
+                    yield {"type": "response.output_item.done", "output_index": output_index, "item": item}
+                yield response_completed(response_id, model, created, items, usage)
+                return
+    except (ImageGenerationError, ImagePollTimeoutError) as exc:
+        # response.created 已经发出，HTTP 状态码无法再改，用 response.failed 告知错误
+        yield response_failed(response_id, model, created, exc)
+        return
+    if first_output is None:  # pragma: no cover - first_output 一定非空
+        raise RuntimeError("image generation failed")
+    yield response_failed(response_id, model, created, message="image generation failed")
 
 
 def collect_response(events: Iterable[dict[str, Any]]) -> dict[str, Any]:

@@ -73,6 +73,16 @@ export type Account = {
   image_cooldown_reason?: string;
   /** 连续冷却档位。 */
   image_cooldown_streak?: number;
+  /** 上传冷却剩余秒数（带参考图上传 429 触发，独立于生图冷却）。 */
+  upload_cooldown_remaining_secs?: number;
+  upload_cooldown_until_at?: string | null;
+  upload_cooldown_reason?: string;
+  upload_cooldown_streak?: number;
+  /** 今日（北京时间自然日）成功生图数 / 单号每日软上限 / 是否已达上限。 */
+  daily_image_date?: string;
+  daily_image_count?: number;
+  daily_image_limit?: number;
+  daily_image_limited?: boolean;
   last_used_at?: string | null;
   proxy?: string | null;
 };
@@ -206,6 +216,8 @@ export type SettingsConfig = {
   image_retention_days?: number | string;
   image_poll_timeout_secs?: number | string;
   image_account_concurrency?: number | string;
+  /** 单账号每日生图软上限（北京时间自然日，0=不限制）。 */
+  image_account_daily_limit?: number | string;
   default_image_model?: string;
   custom_image_models?: string[];
   image_models?: string[];

@@ -384,6 +384,15 @@ docker logs -f chatgpt2api
 - **号池管理新增冷却等待展示**：`GET /api/accounts` 每个账号新增内存态字段 `image_cooldown_remaining_secs` / `image_cooldown_until_at` / `image_cooldown_kind` / `image_cooldown_reason` / `image_cooldown_streak`（重启清空，不影响持久化）；前端账号列表显示冷却剩余时间、释放时刻与原因，顶部新增「冷却等待释放」统计和「可用情况」筛选，且「可调度额度」只统计未冷却的账号。支持手动解除冷却（行内按钮 / 批量操作 → `POST /api/accounts/cooldown/clear`）。无数据迁移。
 - **生图「暂时没空槽位」改为 503 可重试**：`no available image quota`（429 `insufficient_quota`）只在池里确实没有「状态正常且 quota>0」的账号时返回；有候选但全在冷却/在途占满/排队超时、或单请求连续多个账号返回额度/限流无图文本时，返回 `503 image_pool_busy`（message `image quota is temporarily busy, please retry later`），避免下游把临时繁忙误判成额度耗尽而停止调用。冷却到期后按正常并发重新调度（不再限制单并发探活）。无数据迁移。
 - **`no available image quota` 诊断**：该 429 失败会额外写 `image_no_available_quota` 服务端日志，并在调用失败详情的 `pool_diagnostics` 里记录池状态快照（总账号、状态分布、正常有额度/零额度数、冷却数、按请求 plan/source 过滤后的匹配数）。用于排查「界面看着正常账号很多却报没额度」是零额度、冷却还是模型过滤（如 codex 模型只匹配 codex 来源的 Plus/Team/Pro 号）。无数据迁移。
+- **图片任务续轮询使用原账号**：`image_tasks` 新增可选列 `account_email`（启动自动补列），失败任务记录生成账号邮箱；`resume-poll` 用该账号的 `access_token` 与代理创建 backend 继续查询上游会话（旧任务无邮箱时退回可用文本号），并返回更新后的 running 任务。无数据迁移。
+- **`/v1/responses` 流式生图错误处理**：流式生图先取首个输出再发 `response.created`，首包前失败返回对应 HTTP 错误（400/503/502 等）；已开始 SSE 后在生成阶段失败改为输出 `response.failed` 事件（含 error code/message）。无数据迁移。
+- **多图生成部分失败与错误保留**：多图全部失败时保留原异常的状态码/错误类型/错误码/参数与诊断；串行模式与并行模式一致，单张失败不丢弃其它成功图片。无数据迁移。
+- **自动移除限流账号归还代理名额**：`mark_image_result` / `update_account` 自动移除账号时清理内存态并在锁外释放静态代理绑定名额。无数据迁移。
+- **生图无图文本分类补充**：英文 `reached ... limit` 仅匹配含 image/daily 等额度语境，不再把消息限流误判为额度不足；补充无「图片/图像」关键词的额度文案及「生图过于频繁 / 已被限流」限流文案。
+- **生图重试不再被 progress 阻断**：轮询超时、并发限流、token 刷新、TLS/连接超时、文本回复重试均不再因本轮已产出 progress 事件而放弃换号重试（失败尝试输出会被整体丢弃）；503 busy 附 `pool_diagnostics`，全部候选冷却时不再空等 `image_quota_wait_secs`。
+- **上传 429 与生图限流分轨冷却**：带参考图请求在 `/backend-api/files*` 上传返回 429（`upload_protection_limit_exceeded`、`文件上传上限` 等）记独立的「上传冷却」（5→15→30→60 分钟，优先使用文案/结构化重置时间/Retry-After），只影响 `need_upload` 的选号，纯文生图仍可用该号；上传保护 429 不再在文件请求层内部重试。上传冷却字段 `upload_cooldown_until` / `upload_cooldown_streak` / `upload_cooldown_reason` 落库保存。上传 429 不计入账号 `fail`（`count_fail=False`），避免失败保护把仍可文生图的号标异常；下载接口（含 `/download`）429 不视为上传限流；blob PUT 的 `image_upload` context 一并识别；codex 模型参考图内联 data URL 发送、不走文件上传，不参与上传冷却选号/清冷。额度无图文本正则收紧，`提示词长度超出了本次生成允许的长度上限` 这类输入校验文案不再误判为 `quota`。
+- **单号每日生图软上限**：`image_account_daily_limit`（默认 0 不限制）按北京时间自然日统计每号成功生图数；达上限账号当天不参与生图选号（次日 00:00 自动重置），不改 `status` / `quota`，不影响文本对话与手动刷新额度；`list_accounts` 返回当日成功数/上限/是否受限及上传冷却字段。
+- **账号表新列与索引**：accounts 表新增 `daily_image_date` / `daily_image_count` / `upload_cooldown_until` / `upload_cooldown_streak` / `upload_cooldown_reason` 真列，启动自动补列；新增 `ix_accounts_status_daily(status, daily_image_date, daily_image_count)`、`ix_accounts_status_upload_cooldown(status, upload_cooldown_until)` 两个复合索引（启动自动补建）；旧数据无需手动迁移。
 - **号池删除/导入接口返回内存态字段**：`delete_accounts` / `add_account_payloads` 的 `items` 改为 `list_accounts()`，保留 `image_inflight` 与 `image_cooldown_*`，修复筛选冷却账号后单条删除导致剩余冷却账号从列表消失的问题。无数据迁移。
 - **生图超时诊断**：最终超时会额外写 `image_timeout_diagnostics` 日志，并在调用失败日志详情的 `timeout_summary` / `timeout_diagnostics` 里记录原因归类和各阶段耗时。纯新增日志字段，无数据迁移。
 - **新增可选配置**：`single_image_prompt_enabled`（默认开）、
