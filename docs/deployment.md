@@ -380,7 +380,7 @@ docker logs -f chatgpt2api
   选号请求量大幅减少；额度由手动刷新、入池异步刷新与 watcher 更新。
 - **`image_poll_timeout_secs` 只从生图阶段开始计时**：取号排队、上传、bootstrap、
   Sentinel、prepare 不再占用 95 秒预算；首页 bootstrap 解析结果缓存 6 小时。
-- **生图账号级冷却**：上游无图文本会先分类——额度不足（15/30/60/120 分钟）与频率限流（3/6/15/30 分钟）给账号记冷却，冷却中的号不参与选号；内容政策/用户提示词拒绝不冷却、不记账号失败。冷却状态保存在内存中（重启清空），失败后异步校准一次真实额度。文案中的恢复时间只用于内部计算冷却，**不会返回给接口调用方**：额度/限流对外固定为 429 `no available image quota` / `rate limit exceeded`；上游原文只会在内容政策（400）和技术故障（502）响应中出现。无数据迁移。
+- **生图账号级冷却**：上游无图文本会先分类——额度不足（15/30/60/120 分钟）与频率限流（3/6/15/30 分钟）给账号记冷却，冷却中的号不参与选号；内容政策/用户提示词拒绝不冷却、不记账号失败。冷却状态保存在内存中（重启清空），失败后异步校准一次真实额度；冷却阶梯按错误类型分别计数（额度/限流/超时互不叠加），自动移除限流账号时会清理残留冷却字段。文案中的恢复时间只用于内部计算冷却，**不会返回给接口调用方**：额度/限流对外固定为 429 `no available image quota` / `rate limit exceeded`；上游原文只会在内容政策（400）和技术故障（502）响应中出现。无数据迁移。
 - **号池管理新增冷却等待展示**：`GET /api/accounts` 每个账号新增内存态字段 `image_cooldown_remaining_secs` / `image_cooldown_until_at` / `image_cooldown_kind` / `image_cooldown_reason` / `image_cooldown_streak`（重启清空，不影响持久化）；前端账号列表显示冷却剩余时间、释放时刻与原因，顶部新增「冷却等待释放」统计和「可用情况」筛选，且「可调度额度」只统计未冷却的账号。支持手动解除冷却（行内按钮 / 批量操作 → `POST /api/accounts/cooldown/clear`）。无数据迁移。
 - **生图「暂时没空槽位」改为 503 可重试**：`no available image quota`（429 `insufficient_quota`）只在池里确实没有「状态正常且 quota>0」的账号时返回；有候选但全在冷却/在途占满/排队超时返回 `503 image_pool_busy`（message `image quota is temporarily busy, please retry later`），避免下游把临时繁忙误判成额度耗尽而停止调用。冷却到期后按正常并发重新调度（不再限制单并发探活）。无数据迁移。
 - **生图超时诊断**：最终超时会额外写 `image_timeout_diagnostics` 日志，并在调用失败日志详情的 `timeout_summary` / `timeout_diagnostics` 里记录原因归类和各阶段耗时。纯新增日志字段，无数据迁移。
