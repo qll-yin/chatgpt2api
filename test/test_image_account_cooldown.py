@@ -106,6 +106,24 @@ class AccountCooldownTests(unittest.TestCase):
             self.assertEqual(service._image_cooldown_streak["token-1"], 2)
             self.assertEqual(service._image_cooldown_until["token-1"], 2000.0 + 30 * 60)
 
+    def test_cooldown_streak_is_isolated_per_error_kind(self):
+        """配额冷却之后遇到限流，应从限流第一档（3 分钟）开始，不继承配额阶梯。"""
+        service = self._service()
+        with mock.patch("services.account_service.time.monotonic", return_value=1000.0):
+            service.mark_image_result(
+                "token-1", False, kind="quota", reason="quota", attempt_started=999.0
+            )
+        self.assertEqual(service._image_cooldown_streak["token-1"], 1)
+        expired_at = 1000.0 + 15 * 60
+        with mock.patch("services.account_service.time.monotonic", return_value=expired_at + 1):
+            service.mark_image_result(
+                "token-1", False, kind="rate_limit", reason="rate", attempt_started=expired_at
+            )
+        self.assertEqual(service._image_cooldown_streak["token-1"], 1)
+        self.assertEqual(
+            service._image_cooldown_until["token-1"], expired_at + 1 + 3 * 60
+        )
+
     def test_explicit_recovery_seconds_override_ladder(self):
         service = self._service()
         with mock.patch("services.account_service.time.monotonic", return_value=1000.0):

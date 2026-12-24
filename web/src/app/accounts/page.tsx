@@ -156,10 +156,11 @@ function cooldownKindLabel(account: Account) {
 
 function formatCooldownUntil(value?: string | null) {
   if (!value) return "—";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  const pad = (num: number) => String(num).padStart(2, "0");
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  // 后端返回「服务器本地时间」字符串（YYYY-MM-DD HH:MM:SS）。不要用 new Date 按
+  // 浏览器时区重新解析，否则跨时区会显示偏移；直接截取 HH:MM:SS。
+  const match = String(value).match(/(\d{1,2}:\d{2}:\d{2})/);
+  if (match) return match[1];
+  return String(value);
 }
 
 function formatRestoreAt(value?: string | null) {

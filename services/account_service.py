@@ -1562,6 +1562,10 @@ class AccountService:
                 return None
             if account.get("status") == "限流" and config.auto_remove_rate_limited_accounts:
                 self._accounts.pop(access_token, None)
+                self._image_cooldown_until.pop(access_token, None)
+                self._image_cooldown_streak.pop(access_token, None)
+                self._image_cooldown_meta.pop(access_token, None)
+                self._image_timeout_streak.pop(access_token, None)
                 self._save_accounts()
                 log_service.add(LOG_TYPE_ACCOUNT, "自动移除限流账号", {"token": anonymize_token(access_token)})
                 return None
@@ -1708,6 +1712,10 @@ class AccountService:
                 return None
             if account.get("status") == "限流" and config.auto_remove_rate_limited_accounts:
                 self._accounts.pop(access_token, None)
+                self._image_cooldown_until.pop(access_token, None)
+                self._image_cooldown_streak.pop(access_token, None)
+                self._image_cooldown_meta.pop(access_token, None)
+                self._image_timeout_streak.pop(access_token, None)
                 self._save_accounts()
                 log_service.add(LOG_TYPE_ACCOUNT, "自动移除限流账号", {"token": anonymize_token(access_token)})
                 # 额度/状态变了 → 唤醒等在「没号可用」上的请求重新判断
@@ -1745,6 +1753,12 @@ class AccountService:
         current_until = float(self._image_cooldown_until.get(access_token, 0.0))
         started = float(attempt_started) if attempt_started is not None else now
         previous_streak = int(self._image_cooldown_streak.get(access_token, 0) or 0)
+        # ⚠️ 阶梯按错误类型各自计数：quota(15m起) / rate_limit(3m起) / timeout(5m起)
+        #    用的是同一个 _image_cooldown_streak，类型切换时必须从 0 重新累计，
+        #    否则「配额 → 限流」会直接套用限流第二档（6m），多冷却一倍时间。
+        previous_kind = str((self._image_cooldown_meta.get(access_token) or {}).get("kind") or "")
+        if previous_kind and previous_kind != str(kind or "quota"):
+            previous_streak = 0
         if current_until <= 0.0 or current_until <= started:
             streak = previous_streak + 1
         else:
