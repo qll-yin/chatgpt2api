@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.11.22 - 2026-12-24
+
++ [修复] **额度/限流无图文本带 progress 增量时不再换号重试**：`_generate_single_image` 的额度/限流重试条件带了 `not emitted_visible_text`。上游 SSE 的额度文本会先逐段以 `conversation.delta` 产出带文本的 `progress`，等整段结束归类为 `ImageAssistantTextError` 时该标志已为 True，于是只冷却了第一个账号就放弃重试直接失败（池里 40 多个正常号仍偶发 503 busy / 原 429 `no available image quota`）。实际上每次尝试的 `outputs` 只保存在本轮局部列表里，重试时整份丢弃、不会发给客户端（所有端点都是 `_generate_single_image` 返回后才 yield），不存在重复文本问题。现在去掉该限制，连续遇到额度/限流文本会继续按 `MAX_LIMIT_RETRIES`（5）换号快速重试，5 个账号都失败才返回 503 `image_pool_busy`。
++ [测试] 新增回归用例：额度文本前带 `progress` 增量时仍换号重试并返回成功账号的结果（失败尝试的 progress 文本被丢弃）；相关用例通过。
+
 ## 1.11.21 - 2026-12-24
 
 + [修复] **429 `no available image quota` 的第三个来源**：`_generate_single_image` 在连续多个账号返回「额度不足」无图文本（`ImageAssistantTextError`，最多重试 5 个账号）后，直接抛 `ImageGenerationError("no available image quota", 429, insufficient_quota)` —— 不经过选号失败逻辑，所以不会带 `pool_diagnostics`，且池里还有几十个正常账号时也会偶发。现在该分支改为返回 `503 image_pool_busy`（message `image quota is temporarily busy, please retry later`，可重试），写服务端日志 `image_limit_retries_exhausted`，并把 `pool_diagnostics` 挂到异常上（进入调用失败详情）。

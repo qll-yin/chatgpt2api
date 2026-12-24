@@ -391,6 +391,60 @@ class AssistantTextIntegrationTests(unittest.TestCase):
         self.assertEqual(pick.call_count, 6)  # 最多尝试 MAX_LIMIT_RETRIES(5) + 最后一次
         self.assertEqual(getattr(ctx.exception, "pool_diagnostics", None), pool_diag)
 
+    def test_quota_text_with_progress_deltas_still_retries_other_account(self):
+        """额度文本先以 progress 增量流出、再归类为无图文本时，仍应换号重试。
+
+        失败尝试的 outputs 只在局部列表里，重试会被丢弃，不会把额度文本发给客户端。
+        """
+        backend = mock.Mock()
+        calls: list[int] = []
+
+        def fake_stream(b, _request, _index=1, _total=1):
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:
+                yield ImageOutput(
+                    kind="progress", model="gpt-image-2", index=1, total=1,
+                    text="已达到图像生成", upstream_event_type="conversation.delta",
+                )
+                b.image_stream_decision = {
+                    "kind": "quota", "cooldown_secs": 0.0, "reason": "生图额度不足",
+                }
+                yield ImageOutput(
+                    kind="message", model="gpt-image-2", index=1, total=1,
+                    text="已达到图像生成上限", conversation_id="conv-1",
+                )
+            else:
+                b.image_stream_decision = None
+                yield ImageOutput(
+                    kind="result", model="gpt-image-2", index=1, total=1,
+                    data=[{"b64_json": "ok"}], conversation_id="conv-2",
+                )
+
+        with (
+            mock.patch.dict(config.data, {"image_poll_timeout_secs": 30}),
+            mock.patch(
+                "services.protocol.conversation.account_service.get_available_access_token",
+                side_effect=["token-1", "token-2"],
+            ) as pick,
+            mock.patch(
+                "services.protocol.conversation.account_service.get_account",
+                side_effect=lambda t: {"email": f"{t}@x.com"},
+            ),
+            mock.patch("services.protocol.conversation.account_service.mark_image_result"),
+            mock.patch("services.protocol.conversation._schedule_quota_calibration"),
+            mock.patch("services.protocol.conversation.OpenAIBackendAPI", return_value=backend),
+            mock.patch("services.protocol.conversation.stream_image_outputs", side_effect=fake_stream),
+        ):
+            outputs = _generate_single_image(
+                ConversationRequest(prompt="draw", model="gpt-image-2", n=1), 1, 1
+            )
+
+        self.assertEqual(pick.call_count, 2)
+        self.assertEqual(calls, [1, 2])
+        # 失败尝试的 progress 文本被丢弃，最终输出只有成功那个号的结果
+        self.assertEqual([o.kind for o in outputs], ["result"])
+        self.assertEqual(outputs[0].data, [{"b64_json": "ok"}])
+
     def test_content_policy_text_does_not_cool_or_count_fail(self):
         backend = mock.Mock()
 

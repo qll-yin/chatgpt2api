@@ -2306,7 +2306,6 @@ def _generate_single_image(
         tried_tokens.add(token)
 
         emitted_for_token = False
-        emitted_visible_text = False
         returned_message = False
         returned_result = False
         account = account_service.get_account(token) or {}
@@ -2356,8 +2355,6 @@ def _generate_single_image(
                             conversation_id=output.conversation_id,
                         )
                 emitted_for_token = True
-                if output.kind in {"result", "message"} or (output.kind == "progress" and output.text):
-                    emitted_visible_text = True
                 returned_message = output.kind == "message"
                 returned_result = returned_result or output.kind == "result"
                 if (
@@ -2444,9 +2441,13 @@ def _generate_single_image(
             )
             _schedule_quota_calibration(token)
             limit_retry_count += 1
+            # ⚠️ 不要因为「本轮已经产出过进度文本」就放弃换号重试：
+            #    每次尝试的 outputs 都只存在本轮的局部列表里，重试时会被整个丢弃，
+            #    失败尝试的 progress 文本不会先发给客户端，不存在重复文本问题。
+            #    之前用 emitted_visible_text 拦住重试，导致额度文本刚流出几句 progress
+            #    就只冷却一个号、直接失败（池里 40 多个正常号却报 no available quota）。
             if (
-                not emitted_visible_text
-                and limit_retry_count <= MAX_LIMIT_RETRIES
+                limit_retry_count <= MAX_LIMIT_RETRIES
                 and request_deadline > time.monotonic()
             ):
                 logger.warning({
